@@ -28,6 +28,7 @@ const { costRoutes: costFn } = require('./cost');
 const systemRoutes = require('./system');
 const voiceRoutes = require('./voice');
 const lipsyncRoutes = require('./lipsync');
+const shopRoutes = require('./shop');
 
 function setupRouter(cfg, db, log) {
   const r = express.Router();
@@ -59,6 +60,10 @@ const voice = voiceRoutes(db, cfg, log);
 const lipsync = lipsyncRoutes(db, cfg, log);
 const system = systemRoutes(db, cfg, log);
 const templates = templateRoutes.routes(db, cfg, log);
+const shop = shopRoutes(db, log);
+
+  // ---------- shop 带货工作台 ----------
+  r.use('/shop', shop);
 
   // ---------- dramas ----------
   r.get('/dramas', drama.listDramas);

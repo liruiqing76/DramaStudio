@@ -39,7 +39,9 @@ export default {
     "film": "AI 视频生成",
     "aiConfig": "AI 配置",
     "freeCreate": "自由创作",
-    "mediaLibrary": "媒体素材库"
+    "mediaLibrary": "媒体素材库",
+    "shopWorkbench": "带货工作台",
+    "videoEditor": "视频编辑"
   },
   "filmList": {
     "quickStart": "快速开始",

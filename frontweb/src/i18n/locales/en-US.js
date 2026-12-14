@@ -39,7 +39,9 @@ export default {
     "film": "AI Video Generation",
     "aiConfig": "AI Configuration",
     "freeCreate": "Free Create",
-    "mediaLibrary": "Media Library"
+    "mediaLibrary": "Media Library",
+    "shopWorkbench": "Commerce Workbench",
+    "videoEditor": "Video Editor"
   },
   "filmList": {
     "quickStart": "Quick Start",

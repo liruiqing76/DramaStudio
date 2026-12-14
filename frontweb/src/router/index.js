@@ -39,6 +39,18 @@ const router = createRouter({
       name: 'media-library',
       component: () => import('@/views/MediaLibrary.vue'),
       meta: { titleKey: 'route.mediaLibrary' }
+    },
+    {
+      path: '/shop',
+      name: 'shop-workbench',
+      component: () => import('@/views/ShopWorkbench.vue'),
+      meta: { titleKey: 'route.shopWorkbench' }
+    },
+    {
+      path: '/editor',
+      name: 'video-editor',
+      component: () => import('@/views/VideoEditor.vue'),
+      meta: { titleKey: 'route.videoEditor' }
     }
   ]
 })
