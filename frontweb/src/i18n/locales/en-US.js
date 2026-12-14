@@ -2440,5 +2440,19 @@ export default {
   "t761": "正在生成整集视频...",
   "t762": "生成整集视频",
   "t763": "补全并生成流程已执行完成",
-  "t764": "修复缺失流程已执行完成"
+  "t764": "修复缺失流程已执行完成",
+  "t765": "Please enter a one-sentence story premise",
+  "t766": "Submitted, generating the full film in the background",
+  "t767": "Full film generated",
+  "t768": "Cancelled",
+  "t769": "Generation failed",
+  "t770": "No script text available to fill in",
+  "t781": "One-sentence film",
+  "t782": "Enter a one-sentence premise; the system runs script → characters/scenes/props → storyboard → keyframe images → shot videos → merged film automatically",
+  "t783": "e.g. Late at night, a programmer with amnesia finds an old train ticket bearing his own name at an abandoned station; he must recover his memory to decide whether to go home or keep running.",
+  "t784": "Use current script",
+  "t785": "Start generating",
+  "t786": "Film generated",
+  "t787": "Open video",
+  "t788": "Recent runs"
 }

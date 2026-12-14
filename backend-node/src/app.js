@@ -36,12 +36,19 @@ function createApp() {
     ];
     let totalReset = 0;
     for (const { name, errCol, excludeIds } of staleTables) {
+      // 不是所有表都有 updated_at（例如 video_merges），缺失时不要拼进 SQL，
+      // 否则整条 UPDATE 会因 "no such column" 抛错，导致后续表的清理被跳过。
+      const hasUpdatedAt = db.prepare(`PRAGMA table_info(${name})`).all().some((c) => c.name === 'updated_at');
+      const setClause = hasUpdatedAt
+        ? `SET status = 'failed', ${errCol} = '后端重启时自动重置', updated_at = ?`
+        : `SET status = 'failed', ${errCol} = '后端重启时自动重置'`;
+      const args = hasUpdatedAt ? [new Date().toISOString()] : [];
       let info;
       if (excludeIds && excludeIds.length > 0) {
         const placeholders = excludeIds.map(() => '?').join(',');
-        info = db.prepare(`UPDATE ${name} SET status = 'failed', ${errCol} = '后端重启时自动重置', updated_at = ? WHERE status = 'processing' AND deleted_at IS NULL AND id NOT IN (${placeholders})`).run(new Date().toISOString(), ...excludeIds);
+        info = db.prepare(`UPDATE ${name} ${setClause} WHERE status = 'processing' AND deleted_at IS NULL AND id NOT IN (${placeholders})`).run(...args, ...excludeIds);
       } else {
-        info = db.prepare(`UPDATE ${name} SET status = 'failed', ${errCol} = '后端重启时自动重置', updated_at = ? WHERE status = 'processing' AND deleted_at IS NULL`).run(new Date().toISOString());
+        info = db.prepare(`UPDATE ${name} ${setClause} WHERE status = 'processing' AND deleted_at IS NULL`).run(...args);
       }
       if (info.changes > 0) {
         console.log(`[startup] 重置 ${name} 中 ${info.changes} 个卡死的 processing 任务`);
@@ -58,6 +65,26 @@ function createApp() {
       for (const vid of resumableVideoIds) {
         setImmediate(() => resumeVideoPolling(db, logger, vid));
       }
+    }
+
+    // 一句话成片流水线是进程内编排，重启后没有任何执行者会再推进它，
+    // 若不处理会永久卡在 running。这里把残留的运行中流水线标记为失败，
+    // 让前端能拿到明确结论（而不是无限轮询），用户可重新提交。
+    try {
+      const stalePipelines = db.prepare(
+        "SELECT id FROM pipelines WHERE status = 'running'"
+      ).all();
+      if (stalePipelines.length > 0) {
+        db.prepare(
+          "UPDATE pipelines SET status = 'failed', error_msg = '后端重启，流水线中断（可重新提交）', updated_at = ? WHERE status = 'running'"
+        ).run(new Date().toISOString());
+        db.prepare(
+          "UPDATE pipeline_steps SET status = 'failed', error_msg = '后端重启，步骤中断', finished_at = ? WHERE status IN ('running', 'pending') AND pipeline_id IN (SELECT id FROM pipelines WHERE error_msg = '后端重启，流水线中断（可重新提交）')"
+        ).run(new Date().toISOString());
+        console.log(`[startup] 回收 ${stalePipelines.length} 个中断的一键流水线: [${stalePipelines.map((r) => r.id).join(',')}]`);
+      }
+    } catch (e) {
+      console.warn('[startup] 回收中断流水线失败:', e.message);
     }
   } catch (e) {
     console.warn('[startup] 重置卡死任务失败:', e.message);
@@ -111,7 +138,7 @@ function createApp() {
   const webDist = process.env.WEB_DIST_PATH || path.join(process.cwd(), '..', 'frontweb', 'dist');
   if (fs.existsSync(webDist)) {
     app.use('/assets', express.static(path.join(webDist, 'assets')));
-    // 服务 dist 根目录的静态文件（如 favicon.ico 等）
+    // 服务 dist 根目录的静态文件（如 wx.jpg、favicon.ico 等）
     app.use(express.static(webDist, { index: false }));
     app.get('/favicon.ico', (req, res) => {
       const fav = path.join(webDist, 'favicon.ico');
@@ -127,8 +154,8 @@ function createApp() {
   } else {
     app.get('/', (req, res) => {
       res.send(
-        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>DramaStudio</title></head><body>' +
-          '<h1>DramaStudio API</h1><p>后端已启动。请先构建前端：</p>' +
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>LocalMiniDrama</title></head><body>' +
+          '<h1>LocalMiniDrama API</h1><p>后端已启动。请先构建前端：</p>' +
           '<pre>cd web &amp;&amp; pnpm install &amp;&amp; pnpm build</pre>' +
           '<p>然后将 <code>web/dist</code> 放到与 backend-node 同级的 <code>web/dist</code>，或访问 <a href="/health">/health</a> 检查接口。</p></body></html>'
       );

@@ -191,6 +191,56 @@ style:
 }
 ```
 
+### 一句话成片（One-Click）
+
+从一句故事梗概直接产出成品 mp4，后端全自动执行 13 步：
+建剧 → 生成剧本 → 存集 → 提取角色/场景/道具 → 生成分镜 → 角色定妆图 → 场景四视图 → 道具图 → 分镜首帧图 → 分镜视频 → ffmpeg 合成本片。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/one-click/pipelines` | 提交一句话，立即返回 `pipeline_id`，后台继续跑 |
+| GET | `/api/v1/one-click/pipelines` | 最近的一键流水线（`?limit=`，默认 20） |
+| GET | `/api/v1/one-click/pipelines/:id` | 查询进度：13 步明细、`progress`、`result.merged_url` |
+| POST | `/api/v1/one-click/pipelines/:id/cancel` | 取消（等待步骤在下一轮轮询时中断） |
+
+提交示例：
+
+```bash
+curl -X POST http://127.0.0.1:5679/api/v1/one-click/pipelines \
+  -H 'Content-Type: application/json' \
+  -d '{"premise":"深夜，失忆的程序员在废弃车站捡到写着自己名字的旧车票。","episode_count":1,"storyboard_count":4,"shot_duration":5,"aspect_ratio":"16:9"}'
+```
+
+可选字段：`episode_count`、`storyboard_count`、`shot_duration`、`genre`、`style`、
+`aspect_ratio`、`video_model`、`image_model`、`local_fallback_video`、`max_video_attempts`、
+`burn_narration_subtitles`、`watermark_text`。
+
+**失败兜底**：单个分镜视频生成失败（如上游 503）时，会自动改用首帧 Ken Burns 推镜生成
+兜底片段，保证整片仍可合成。用 `local_fallback_video: false` 可关闭。
+
+#### 验收层（Validation）
+
+流水线每一步的产出在进入下一步之前都会做内容校验（`src/services/oneClickValidation.js`），
+而不是只看「有没有返回值」。这是踩过坑之后的硬要求：
+
+> 实测事故：模型返回「无法生成剧本。原因说明：您提供的梗概显示为乱码…」的**拒稿文本**，
+> 旧代码只判空，于是把它当剧本走完 13 步，烧掉 25 分钟算力后产出一部「关于失败的短片」。
+
+| 校验点 | 拦什么 | 失败表现 |
+|---|---|---|
+| `stepStory` | 拒稿话术、内容过短（<60 字）、梗概乱码 | 第 2 步即失败，附带模型原话 |
+| `stepStory`（用户剧本） | 同上——贴进来的拒稿文本同样拦 | 同上 |
+| `stepStoryboard` | 分镜描述是「错误提示卡片」而非剧情、全无画面提示词 | 分镜步骤失败，不进入生图 |
+| `stepStoryboardImages` | 磁盘上不存在 / 小于 8KB 的空白图 | 剔除坏图并置空 `image_url` |
+| `stepStoryboardVideos` | 0 字节或 ffprobe 读不出时长的损坏 mp4 | 该片段改用本地兜底重做 |
+| `stepMerge` | 成片文件不存在、过小、读不出时长 | 成片验收失败，不返回假成功 |
+
+设计原则：**找不到就跳过，明确坏了才判失败**。远程地址或按约定拼不出的路径属于「无法核对」，
+不阻断流程——验收层的职责是发现明确坏了的东西，不是对一切找不到的东西下结论。
+
+前端入口：`/film/:id` 页面「一句话成片」区块，提交后前端每 5 秒轮询进度，
+完成即内嵌播放器直接播放成品。
+
 ### 剧集（Drama）
 
 | 方法 | 路径 | 说明 |

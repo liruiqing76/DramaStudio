@@ -442,6 +442,17 @@ const shop = shopRoutes(db, log);
     log.warn('Guardian service failed to start', { error: e.message });
   }
 
+  // 一句话成片：把「建剧本 → 抽角色/场景/道具 → 分镜 → 定妆图/分镜图 → 分镜视频 → 合并」串成一条流水线
+  try {
+    const oneClick = require('./oneClick')(db, cfg, log);
+    r.post('/one-click/pipelines', oneClick.start);
+    r.get('/one-click/pipelines', oneClick.list);
+    r.get('/one-click/pipelines/:id', oneClick.status);
+    r.post('/one-click/pipelines/:id/cancel', oneClick.cancel);
+  } catch (e) {
+    log.warn('One-click pipeline routes failed to register', { error: e.message });
+  }
+
   return r;
 }
 

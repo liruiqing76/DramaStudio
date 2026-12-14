@@ -340,6 +340,90 @@
         </div>
       </el-dialog>
 
+      <!-- 一句话成片（全自动，不依赖已有剧集） -->
+      <section class="section card one-click-movie-section">
+        <div class="ocm-header">
+          <h3 class="ocm-title">{{ $t('t781') }}</h3>
+          <span class="ocm-hint">{{ $t('t782') }}</span>
+        </div>
+
+        <el-input
+          v-model="oneClickPremise"
+          type="textarea"
+          :rows="3"
+          :placeholder="$t('t783')"
+          :disabled="oneClickRunning"
+          maxlength="500"
+          show-word-limit
+          class="ocm-premise"
+        />
+
+        <div class="ocm-actions">
+          <el-select v-model="oneClickAspectRatio" :disabled="oneClickRunning" style="width: 120px">
+            <el-option :label="$t('t066')" value="16:9" />
+            <el-option :label="$t('t067')" value="9:16" />
+            <el-option :label="$t('t068')" value="3:4" />
+            <el-option :label="$t('t069')" value="1:1" />
+            <el-option :label="$t('t070')" value="21:9" />
+          </el-select>
+          <el-select v-model="oneClickShotDuration" :disabled="oneClickRunning" style="width: 110px">
+            <el-option :label="$t('t071')" :value="4" />
+            <el-option :label="$t('t072')" :value="5" />
+            <el-option :label="$t('t073')" :value="8" />
+            <el-option :label="$t('t074')" :value="10" />
+          </el-select>
+          <el-input-number v-model="oneClickStoryboardCount" :min="1" :max="20" :disabled="oneClickRunning" style="width: 130px" />
+          <el-input-number v-model="oneClickEpisodeCount" :min="1" :max="10" :disabled="oneClickRunning" style="width: 120px" />
+          <el-button :disabled="oneClickRunning" @click="setOneClickPremiseFromStory">{{ $t('t784') }}</el-button>
+          <el-button
+            type="primary"
+            :loading="oneClickRunning"
+            :disabled="oneClickRunning"
+            @click="startOneClickMovie"
+          >
+            {{ $t('t785') }}
+          </el-button>
+          <el-button v-if="oneClickRunning" type="danger" @click="cancelOneClickMovie">{{ $t('t304') }}</el-button>
+        </div>
+
+        <div v-if="oneClickRunning || oneClickSteps.length > 0 || oneClickError" class="ocm-status">
+          <el-progress
+            :percentage="Math.round((oneClickSteps.filter(s => s.status === 'completed').length / Math.max(1, oneClickSteps.length)) * 100)"
+            :status="oneClickError ? 'exception' : (oneClickRunning ? undefined : 'success')"
+            :stroke-width="8"
+          />
+          <div v-if="oneClickCurrentStep" class="ocm-current">{{ oneClickCurrentStep }}</div>
+          <div class="ocm-steps">
+            <span
+              v-for="s in oneClickSteps"
+              :key="s.step_id"
+              class="ocm-step"
+              :class="'ocm-step--' + s.status"
+              :title="s.error_msg || s.title"
+            >{{ s.title }}</span>
+          </div>
+          <el-alert v-if="oneClickError" :title="oneClickError" type="error" :closable="false" show-icon />
+        </div>
+
+        <div v-if="oneClickResult && oneClickResult.merged_url" class="ocm-result">
+          <video :src="oneClickResult.merged_url" controls class="ocm-video" />
+          <div class="ocm-result-meta">
+            <span>{{ $t('t786') }}</span>
+            <a :href="oneClickResult.merged_url" target="_blank" rel="noopener">{{ $t('t787') }}</a>
+          </div>
+        </div>
+
+        <div v-if="oneClickHistory.length" class="ocm-history">
+          <div class="ocm-history-title">{{ $t('t788') }}</div>
+          <div v-for="h in oneClickHistory" :key="h.pipeline_id" class="ocm-history-row">
+            <span class="ocm-history-id">#{{ h.pipeline_id }}</span>
+            <span class="ocm-history-status" :class="'ocm-step--' + h.status">{{ h.status }}</span>
+            <a v-if="h.merged_url" :href="h.merged_url" target="_blank" rel="noopener">{{ $t('t787') }}</a>
+            <span v-else class="ocm-history-time">{{ h.created_at }}</span>
+          </div>
+        </div>
+      </section>
+
       <!-- 一键全流程生成 -->
       <section class="section card pipeline-section">
         <div class="one-click-actions">
@@ -2709,6 +2793,7 @@ import { sceneAPI } from '@/api/scenes'
 import { taskAPI } from '@/api/task'
 import { imagesAPI } from '@/api/images'
 import { videosAPI } from '@/api/videos'
+import { oneClickAPI } from '@/api/oneClick'
 import { storyboardsAPI } from '@/api/storyboards'
 import { uploadAPI } from '@/api/upload'
 import { characterLibraryAPI } from '@/api/characterLibrary'
@@ -2889,6 +2974,23 @@ const pipelineCountdownMsg = ref('')  // 倒计时说明文字
 const pipelineConcurrency = ref(3)
 const pipelineVideoConcurrency = ref(3)
 const pipelineActiveTasks = reactive(new Set())
+
+// 一句话成片（后端 /one-click/pipelines 全流程）
+const oneClickRunning = ref(false)
+const oneClickPipelineId = ref(null)
+const oneClickPremise = ref('')
+const oneClickEpisodeCount = ref(1)
+const oneClickStoryboardCount = ref(4)
+const oneClickShotDuration = ref(5)
+const oneClickGenre = ref('')
+/** 留空表示跟随当前项目风格（提交时实时取 generationStyle） */
+const oneClickStyle = ref('')
+const oneClickAspectRatio = ref(projectAspectRatio.value || '16:9')
+const oneClickSteps = ref([])
+const oneClickCurrentStep = ref('')
+const oneClickError = ref('')
+const oneClickResult = ref(null)
+const oneClickHistory = ref([])
 
 async function loadPipelineConcurrency() {
   try {
@@ -7308,6 +7410,128 @@ async function startTextFrameworkPipeline() {
   }
 }
 
+// ══════════════════════════════════════════════════════════════
+// 一句话成片：premise → 后端 13 步流水线 → 成品 mp4
+// 与上面的 startOneClickPipeline 不同，本流程不依赖已有剧集，
+// 完全由后端 /one-click/pipelines 承担，前端只负责提交与轮询。
+// ══════════════════════════════════════════════════════════════
+let oneClickPollTimer = null
+
+function stopOneClickPoll() {
+  if (oneClickPollTimer) {
+    clearTimeout(oneClickPollTimer)
+    oneClickPollTimer = null
+  }
+}
+
+function resetOneClickState() {
+  stopOneClickPoll()
+  oneClickPipelineId.value = null
+  oneClickSteps.value = []
+  oneClickCurrentStep.value = ''
+  oneClickError.value = ''
+  oneClickResult.value = null
+}
+
+async function startOneClickMovie() {
+  if (oneClickRunning.value) return
+  const premise = String(oneClickPremise.value || '').trim()
+  if (!premise) {
+    ElMessage.warning(t('t765'))
+    return
+  }
+  resetOneClickState()
+  oneClickRunning.value = true
+  try {
+    const payload = {
+      premise,
+      episode_count: Number(oneClickEpisodeCount.value) || 1,
+      storyboard_count: Number(oneClickStoryboardCount.value) || 4,
+      shot_duration: Number(oneClickShotDuration.value) || 5,
+      style: oneClickStyle.value || getSelectedStyle() || undefined,
+      aspect_ratio: oneClickAspectRatio.value || projectAspectRatio.value || undefined
+    }
+    if (oneClickGenre.value) payload.genre = oneClickGenre.value
+    const out = await oneClickAPI.start(payload)
+    oneClickPipelineId.value = out?.pipeline_id ?? null
+    if (!oneClickPipelineId.value) throw new Error('未返回 pipeline_id')
+    ElMessage.success(t('t766'))
+    pollOneClickStatus()
+  } catch (e) {
+    oneClickError.value = e?.message || String(e)
+    oneClickRunning.value = false
+  }
+}
+
+async function pollOneClickStatus() {
+  const id = oneClickPipelineId.value
+  if (!id) return
+  stopOneClickPoll()
+  try {
+    const st = await oneClickAPI.get(id)
+    if (!st) return
+    oneClickSteps.value = Array.isArray(st.steps) ? st.steps : []
+    const running = oneClickSteps.value.find((s) => s.status === 'running')
+    const failed = oneClickSteps.value.find((s) => s.status === 'failed')
+    oneClickCurrentStep.value = running?.title || failed?.title || ''
+    if (st.status === 'completed') {
+      oneClickResult.value = st.result || null
+      oneClickError.value = ''
+      oneClickRunning.value = false
+      ElMessage.success(t('t767'))
+      loadOneClickHistory()
+      return
+    }
+    if (st.status === 'failed' || st.status === 'cancelled') {
+      oneClickError.value = st.error_msg || (st.status === 'cancelled' ? t('t768') : t('t769'))
+      oneClickRunning.value = false
+      loadOneClickHistory()
+      return
+    }
+  } catch (e) {
+    oneClickError.value = e?.message || String(e)
+  }
+  if (oneClickRunning.value) {
+    oneClickPollTimer = setTimeout(pollOneClickStatus, 5000)
+  }
+}
+
+async function cancelOneClickMovie() {
+  const id = oneClickPipelineId.value
+  if (!id) return
+  try {
+    await oneClickAPI.cancel(id)
+    ElMessage.info(t('t768'))
+  } catch (_) {}
+  oneClickRunning.value = false
+  stopOneClickPoll()
+  pollOneClickStatus()
+}
+
+async function loadOneClickHistory() {
+  try {
+    const rows = await oneClickAPI.list({ limit: 10 })
+    oneClickHistory.value = Array.isArray(rows) ? rows : []
+  } catch (_) {}
+}
+
+function setOneClickPremiseFromStory() {
+  const src = String(scriptContent.value || '').trim()
+  if (!src) {
+    ElMessage.warning(t('t770'))
+    return
+  }
+  oneClickPremise.value = src.slice(0, 500)
+}
+
+onMounted(() => {
+  loadOneClickHistory()
+})
+
+onBeforeUnmount(() => {
+  stopOneClickPoll()
+})
+
 function setPipelineStep(idx, text) {
   pipelineStepIndex.value = idx
   pipelineCurrentStep.value = t('t714', { arg0: idx, arg1: pipelineStepTotal.value, arg2: text })
@@ -8855,6 +9079,124 @@ html.light .section-title { color: #1e1b4b; }
   white-space: nowrap;
   font-weight: 600;
 }
+/* ── 一句话成片 ── */
+.one-click-movie-section {
+  padding: 14px 16px !important;
+}
+.ocm-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.ocm-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--el-text-color-primary);
+}
+.ocm-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.5;
+}
+.ocm-premise {
+  margin-bottom: 10px;
+}
+.ocm-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ocm-status {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ocm-current {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+.ocm-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ocm-step {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-secondary);
+  border: 1px solid transparent;
+}
+.ocm-step--running {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  border-color: var(--el-color-primary-light-7);
+}
+.ocm-step--completed {
+  background: var(--el-color-success-light-9);
+  color: var(--el-color-success);
+}
+.ocm-step--failed {
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
+}
+.ocm-step--skipped {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.ocm-result {
+  margin-top: 14px;
+}
+.ocm-video {
+  width: 100%;
+  max-height: 420px;
+  border-radius: 8px;
+  background: #000;
+}
+.ocm-result-meta {
+  margin-top: 6px;
+  display: flex;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+}
+.ocm-history {
+  margin-top: 14px;
+  border-top: 1px dashed var(--el-border-color-light);
+  padding-top: 10px;
+}
+.ocm-history-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: var(--el-text-color-regular);
+}
+.ocm-history-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  padding: 3px 0;
+  color: var(--el-text-color-secondary);
+}
+.ocm-history-id {
+  font-family: var(--el-font-family-mono, monospace);
+}
+.ocm-history-status {
+  padding: 1px 7px;
+  border-radius: 9px;
+  background: var(--el-fill-color-light);
+}
+.ocm-history-time {
+  color: var(--el-text-color-placeholder);
+}
+
 .pipeline-status {
   margin-top: 12px;
   padding: 12px;
