@@ -38,6 +38,11 @@ function parseRetryAfter(headerValue) {
  */
 function isRateLimited(status, detail) {
   if (status === 429) return true;
+  // 503 Service Unavailable：HTTP 语义上永远是服务临时过载/队列满（Agnes 视频队列满、限流）。
+  // 实战（2026-11-12）Agnes 503 常返回空体或无关键字 body（不含 queue_full 等词），
+  // 靠关键字匹配会把临时 503 直接判死导致段失败。故一律视为可重试，
+  // 由上层 maxRetries 上限兜底永久性故障，不再解析 body。
+  if (status === 503) return true;
   if (status !== 401) return false;
   try {
     const bodyText =
@@ -52,7 +57,7 @@ function isRateLimited(status, detail) {
 }
 
 /**
- * 带退避的 429 重试。
+ * 带退避的限流重试（429 / Agnes 视频队列满 503 video_queue_full）。
  * @param {Function} fn - async (attempt) => 返回 { status, text?, raw?, headers?, ... }。只要返回即视为"拿到响应"（含错误码），由重试逻辑决定是否再试。
  * @param {object} opts - { log?, tag?, maxRetries=3, baseDelayMs=5000, maxDelayMs=60000, onRetry? }
  * @returns {Promise<object>} 最后一次响应对象（也可能是非 429 的失败响应，由调用方处理）
@@ -91,7 +96,7 @@ async function withRateLimitRetry(fn, opts = {}) {
     waitMs += Math.floor(Math.random() * 1000);
 
     if (log && log.warn) {
-      log.warn(`[rate-limit] ${tag} 收到限流(429)，第 ${attempt + 1}/${maxRetries} 次重试，等待 ${Math.round(waitMs / 1000)}s`, {
+      log.warn(`[rate-limit] ${tag} 收到限流(${status}，含 429 / 503 video_queue_full)，第 ${attempt + 1}/${maxRetries} 次重试，等待 ${Math.round(waitMs / 1000)}s`, {
         status, wait_ms: waitMs,
       });
     }

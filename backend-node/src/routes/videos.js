@@ -2,6 +2,7 @@ const response = require('../response');
 const videoService = require('../services/videoService');
 const taskService = require('../services/taskService');
 const videoClient = require('../services/videoClient');
+const videoMergeService = require('../services/videoMergeService');
 const { normalizeAspectRatioForApi } = videoClient;
 
 function routes(db, log) {
@@ -18,81 +19,10 @@ function routes(db, log) {
     },
     create: (req, res) => {
       try {
-        const body = req.body || {};
-        const task = taskService.createTask(db, log, 'video_generation', String(body.drama_id || ''));
-        const now = new Date().toISOString();
-        const dramaId = Number(body.drama_id) || 0;
-        const storyboardId = body.storyboard_id != null ? Number(body.storyboard_id) : null;
-        // provider 仅用于记录/展示。前端（FilmCreate.vue / FreeCreate.vue）的 5 处
-        // videosAPI.create 调用都不传 provider，历史上这里硬编码 'chatfire'，
-        // 导致库里所有 video_generations.provider 都记成了 chatfire（与实际使用的
-        // Agnes 不符，排查/统计失真）。改为按当前默认视频配置推断真实 provider。
-        let provider = body.provider;
-        if (!provider) {
-          try {
-            const cfgVideo = videoClient.getDefaultVideoConfig(db);
-            provider = (cfgVideo && (cfgVideo.provider || cfgVideo.ai_provider)) || 'openai';
-          } catch (_) {
-            provider = 'openai';
-          }
-        }
-        let prompt = body.prompt || '';
-        const style = (body.style || '').toString().trim();
-        if (style) {
-          const baseLower = String(prompt || '').toLowerCase();
-          const styleLower = style.toLowerCase();
-          if (!baseLower.includes(styleLower)) {
-            prompt = prompt ? `${prompt}. Style: ${style}` : `Style: ${style}`;
-          }
-        }
-        const model = body.model ?? null;
-        const duration = body.duration ?? null;
-        // 画幅：请求体归一化（全角冒号等）后写入 DB；未传则从 drama.metadata 读取并同样归一化
-        let aspectRatio = null;
-        if (body.aspect_ratio != null && String(body.aspect_ratio).trim() !== '') {
-          aspectRatio = normalizeAspectRatioForApi(body.aspect_ratio);
-        }
-        if (!aspectRatio && dramaId) {
-          try {
-            const dramaRow = db.prepare('SELECT metadata FROM dramas WHERE id = ? AND deleted_at IS NULL').get(dramaId);
-            if (dramaRow && dramaRow.metadata) {
-              const meta = typeof dramaRow.metadata === 'string' ? JSON.parse(dramaRow.metadata) : dramaRow.metadata;
-              if (meta && meta.aspect_ratio) aspectRatio = normalizeAspectRatioForApi(meta.aspect_ratio);
-            }
-          } catch (_) {}
-        }
-        const resolution = body.resolution ?? null;
-        const seed = body.seed != null ? Number(body.seed) : null;
-        const cameraFixed = body.camera_fixed != null ? (body.camera_fixed ? 1 : 0) : null;
-        const watermark = body.watermark != null ? (body.watermark ? 1 : 0) : 0;
-        const imageUrl = body.image_url ?? null;
-        // 首尾帧：支持 URL 或本地路径（sxy，存到 first_frame_url / last_frame_url）
-        const firstFrameUrl = body.first_frame_url ?? body.first_frame_local_path ?? null;
-        const lastFrameUrl = body.last_frame_url ?? body.last_frame_local_path ?? null;
-        // 多图模式：sxy，存 JSON 数组到 reference_image_urls
-        const refImagesJson =
-          body.reference_image_urls && Array.isArray(body.reference_image_urls)
-            ? JSON.stringify(body.reference_image_urls.slice(0, 10))
-            : null;
-        db.prepare(
-          `INSERT INTO video_generations (drama_id, storyboard_id, provider, prompt, model, duration, aspect_ratio, resolution, seed, camera_fixed, watermark, image_url, first_frame_url, last_frame_url, reference_image_urls, status, task_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?)`
-        ).run(dramaId, storyboardId, provider, prompt, model, duration, aspectRatio, resolution, seed, cameraFixed, watermark, imageUrl, firstFrameUrl, lastFrameUrl, refImagesJson, task.id, now, now);
-        const videoGenId = db.prepare('SELECT last_insert_rowid() as id').get().id;
-        setImmediate(() => {
-          videoService.processVideoGeneration(db, log, videoGenId).catch(err => {
-            log.error('processVideoGeneration failed', { videoGenId, error: err.message, stack: err.stack });
-            const now = new Date().toISOString();
-            db.prepare('UPDATE video_generations SET status = ?, error_msg = ?, updated_at = ? WHERE id = ?')
-              .run('failed', err.message, now, videoGenId);
-            if (task.id) {
-              const taskService = require('../services/taskService');
-              taskService.updateTaskError(db, task.id, err.message);
-            }
-          });
-        });
-        const item = videoService.getById(db, videoGenId);
-        response.created(res, item || { id: videoGenId, task_id: task.id, status: 'processing' });
+        // 落库 + 异步生成的细节下沉到 service，一键成片流水线复用同一套逻辑
+        const created = videoService.createGeneration(db, log, req.body || {});
+        const item = videoService.getById(db, created.id);
+        response.created(res, item || created);
       } catch (err) {
         log.error('videos create', { error: err.message });
         response.internalError(res, err.message);
@@ -127,9 +57,93 @@ function routes(db, log) {
         response.internalError(res, err.message);
       }
     },
-    episodeBatch: (req, res) => {
+    /**
+     * 按剧集自动串接所有分镜视频并合成一条成片。
+     *
+     * 用于「一键成片」：前端分镜视频是逐条异步生成的，本接口先收集本集所有
+     * 已完成的视频片段，再复用 finalizeEpisode 同款 videoMergeService（ffmpeg
+     * concat）合成单一 mp4。dsh-agnes-media 插件能「出完整视频」正是因为它
+     * 把「逐镜生成 → 拼接成片」做成了同一条自动链，此前这里是空实现（只 return []）。
+     */
+    episodeBatch: async (req, res) => {
       try {
-        response.success(res, []);
+        const body = req.body || {};
+        const episodeId = Number(req.params.episode_id || body.episode_id || 0);
+        if (!episodeId) return response.badRequest(res, '缺少 episode_id');
+
+        const ep = db.prepare('SELECT * FROM episodes WHERE id = ? AND deleted_at IS NULL').get(episodeId);
+        if (!ep) return response.notFound(res, '剧集不存在');
+
+        const baseUrl = body.base_url || (req.protocol && req.get ? `${req.protocol}://${req.get('host')}` : '');
+
+        // 收集本集已完成且有视频地址的分镜，按分镜序号排序
+        const rows = db.prepare(
+          `SELECT id, storyboard_number, video_url, local_path, duration
+             FROM storyboards
+            WHERE episode_id = ? AND deleted_at IS NULL
+              AND COALESCE(video_url, '') <> ''
+            ORDER BY storyboard_number ASC, id ASC`
+        ).all(episodeId);
+
+        const scenes = [];
+        for (const sb of rows) {
+          let url = sb.video_url;
+          // 相对/本地路径需转成后端可访问的静态 URL（与 dramaService.finalizeEpisode 一致）
+          if (sb.local_path && !/^https?:\/\//i.test(url)) {
+            try {
+              const cfg = require('../config').loadConfig();
+              let staticBase = cfg.storage?.base_url || '';
+              if (!staticBase && baseUrl) staticBase = baseUrl + '/static';
+              staticBase = String(staticBase).replace(/\/$/, '');
+              url = `${staticBase}/${String(sb.local_path).replace(/^\//, '')}`;
+            } catch (_) {}
+          }
+          if (!/^https?:\/\//i.test(url) && !sb.local_path) continue;
+          scenes.push({
+            scene_id: sb.id,
+            video_url: url,
+            duration: Number(sb.duration) || 5,
+            order: scenes.length,
+          });
+        }
+
+        if (scenes.length === 0) {
+          return response.success(res, {
+            episode_id: episodeId, merge_id: null, task_id: null,
+            scenes_count: 0, message: '本集暂无可合成的视频片段',
+          });
+        }
+
+        const drama = ep.drama_id
+          ? db.prepare('SELECT title FROM dramas WHERE id = ? AND deleted_at IS NULL').get(ep.drama_id)
+          : null;
+        const title = drama && drama.title
+          ? `${drama.title} - 第${ep.episode_number ?? episodeId}集`
+          : null;
+
+        const created = videoMergeService.create(db, log, {
+          episode_id: episodeId,
+          drama_id: ep.drama_id,
+          title,
+          scenes,
+          provider: 'ffmpeg',
+          merge_options: {
+            burn_narration_subtitles: !!body.burn_narration_subtitles,
+            burn_dialogue_audio: !!body.burn_dialogue_audio,
+          },
+        });
+        db.prepare('UPDATE episodes SET status = ? WHERE id = ?').run('processing', episodeId);
+        setImmediate(() => {
+          videoMergeService.processVideoMerge(db, log, created.merge_id, baseUrl).catch((err) => {
+            log.error('episodeBatch processVideoMerge failed', { merge_id: created.merge_id, error: err.message });
+          });
+        });
+        response.created(res, {
+          episode_id: episodeId,
+          merge_id: created.merge_id,
+          task_id: created.task_id,
+          scenes_count: scenes.length,
+        });
       } catch (err) {
         log.error('videos episode batch', { error: err.message });
         response.internalError(res, err.message);

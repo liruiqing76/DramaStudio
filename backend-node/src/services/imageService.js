@@ -1468,6 +1468,42 @@ async function processImageGeneration(db, log, imageGenId) {
         log.warn('[图生] 首尾帧 prompt 清洗跳过', { id: imageGenId, error: sanitizeErr.message });
       }
     }
+    // ── Step 3.6: 分镜 prompt 人物缺失补齐（2026-11-12）────────────────
+    // 部分分镜 image_prompt 只有场景描述（如"赛道中央空荡"），不含任何角色名，
+    // 人物只能靠参考图单边锚定 → 模型自由发挥脸型/造型，成片人物丑且漂移。
+    // 这里仅当 prompt 完全没提角色名时，补「画面主体人物 + characters.appearance 外貌」，
+    // 与参考图形成文字+图像双重锁定；已提及角色名的分镜交给上面的 sanitizeFramePrompt 处理。
+    if (row.storyboard_id && finalPrompt) {
+      try {
+        const { parseStoryboardCharacterIds, injectCharacterAppearance } = require('../utils/characterPrompt');
+        const sbRow = db.prepare('SELECT characters FROM storyboards WHERE id = ? AND deleted_at IS NULL')
+          .get(Number(row.storyboard_id));
+        const charIds = parseStoryboardCharacterIds(sbRow && sbRow.characters);
+        if (charIds.length) {
+          const ph = charIds.map(() => '?').join(',');
+          const chars = db.prepare(
+            `SELECT id, name, appearance, identity_anchors FROM characters
+             WHERE id IN (${ph}) AND deleted_at IS NULL`
+          ).all(...charIds);
+          const mentioned = chars.some((c) => c.name && finalPrompt.includes(c.name));
+          if (!mentioned) {
+            const injected = injectCharacterAppearance(finalPrompt, chars);
+            if (injected !== finalPrompt) {
+              finalPrompt = injected;
+              log.info('[图生] Step3.6 分镜 prompt 缺人物，已补角色外貌锚定', {
+                id: imageGenId,
+                storyboard_id: row.storyboard_id,
+                characters: chars.map((c) => c.name),
+                injected_len: finalPrompt.length,
+              });
+            }
+          }
+        }
+      } catch (injErr) {
+        log.warn('[图生] 人物外貌补齐跳过', { id: imageGenId, error: injErr.message });
+      }
+    }
+
     if (isFrameIdentityLock) {
       log.info('[图生] 首尾帧/关键帧：启用身份锁定负面提示词', {
         id: imageGenId,

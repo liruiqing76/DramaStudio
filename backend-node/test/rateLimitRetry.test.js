@@ -25,6 +25,21 @@ test('isRateLimited：429 必真；401 仅当含限流字样', () => {
   assert.ok(!isRateLimited(401, { raw: 'invalid api key' }));
 });
 
+test('isRateLimited：503 一律视为临时限流可重试（实战教训）', () => {
+  // Agnes 视频队列满返回 503 {code:video_queue_full, message:视频队列已满}
+  // 2026-11-12 实战：Agnes 503 常返回空体/无关键字 body（不含 queue_full 等词），
+  // 旧实现靠关键字匹配导致 13/15 段直接判死 failed。503 = Service Unavailable，
+  // HTTP 语义上永远是临时过载，必须无条件重试（重试上限 maxRetries 兜底永久故障）。
+  assert.ok(isRateLimited(503, { raw: '{"code":"video_queue_full","message":"视频队列已满，请稍后重试"}' }));
+  assert.ok(isRateLimited(503, { text: 'video_queue_full' }));
+  assert.ok(isRateLimited(503, { raw: 'Service Unavailable: overloaded' }));
+  assert.ok(isRateLimited(503, { raw: '' }));       // 空体
+  assert.ok(isRateLimited(503, {}));                // 无 body
+  assert.ok(isRateLimited(503, { raw: 'upstream gone' })); // 无关键字也重试
+  assert.ok(!isRateLimited(500, {}));
+  assert.ok(!isRateLimited(502, {}));
+});
+
 test('withRateLimitRetry：429 后重试成功', async () => {
   let calls = 0;
   const r = await withRateLimitRetry(async () => {

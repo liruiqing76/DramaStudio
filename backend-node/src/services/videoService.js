@@ -204,6 +204,29 @@ function maybeNormalizeVideoAfterDownload(storagePath, localPath, row, videoGenI
 }
 
 /**
+ * Agnes 视频生成「首帧优先」判定。
+ *
+ * Agnes 官方硬约束：mode=reference（角色/场景参考图）与 首尾帧 不能同时使用，
+ * 二者必选其一。历史实现把分镜角色服装图+场景图无条件塞进 reference，导致
+ * 即便分镜已有显式首帧，也被迫走 reference 模式 → 首帧构图/机位/光线全部丢弃
+ * → 段间场景不一致、角色漂移。
+ *
+ * 正确策略：首帧图（imageService 阶段已用角色定妆照+四视图+场景图锁好角色与场景）
+ * 本身就是最强一致性锚点，有首/尾帧时一律 keyframe（首帧+尾帧继承构图），不再覆盖
+ * reference；仅当分镜根本没有首/尾帧时，才用角色服装图+场景图兜底 reference。
+ *
+ * @param {{first_frame_url?:string,last_frame_url?:string,image_url?:string}} opts
+ * @returns {boolean} true=优先 keyframe（保留首/尾帧），false=走 reference 兜底
+ */
+function agnesReferencePriority(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  const has = (v) => typeof v === 'string' && v.trim().length > 0;
+  // 显式首/尾帧（含 image_url）存在 → 优先 keyframe，忽略任何误塞的 reference_image_urls
+  if (has(opts.first_frame_url) || has(opts.last_frame_url) || has(opts.image_url)) return true;
+  return false;
+}
+
+/**
  * 解析分镜用于生成视频的角色一致性参考素材（带语义标签）。
  * 仅供 Agnes 视频 reference 模式使用（其语义是「角色定妆照锁外貌+服装」），
  * 不包含首尾帧分镜画面（首尾帧应走 first_frame_url / last_frame_url）。
@@ -289,15 +312,6 @@ function resolveStoryboardVideoReferences(db, storyboardId) {
   return items;
 }
 
-/**
- * Agnes 模式策略：显式存在首/尾帧（含旧字段 image_url，Agnes 将其视作首帧兜底）→ 走
- * keyframe 模式锁定构图；否则走 reference 模式（角色定妆+场景锁一致性）。
- * Agnes 官方硬约束两者互斥，此函数是「有构图锁 vs 有角色参考」的取舍判据。
- */
-function agnesReferencePriority(rowLike) {
-  return Boolean(rowLike && (rowLike.first_frame_url || rowLike.last_frame_url || rowLike.image_url));
-}
-
 async function processVideoGeneration(db, log, videoGenId) {
   log.info('processVideoGeneration started', { videoGenId });
   const row = db.prepare('SELECT * FROM video_generations WHERE id = ? AND deleted_at IS NULL').get(Number(videoGenId));
@@ -329,45 +343,39 @@ async function processVideoGeneration(db, log, videoGenId) {
     }
     /** Agnes reference 模式素材清单（带语义标签），用于 prompt 生成 <Picture N> 引用 */
     let agnesRefItems = null;
-    // Agnes 官方硬约束：reference（角色定妆+场景）与 keyframe（首尾帧）模式互斥。
-    // 首尾帧承载分镜的构图/机位/站位，是画面质量的第一来源；角色服装一致性由首帧画面
-    // 本身继承（首帧分镜图就是用角色参考图生成的）。因此**显式存在首/尾帧时优先 keyframe**，
-    // 不再自动注入角色/场景参考图；只有没有首尾帧的纯文生视频才注入定妆+场景参考。
-    // ⚠️ 历史问题：前端经典模式误把首尾帧图片路径塞进 reference_image_urls（而非
-    // first_frame_url / last_frame_url），导致本流程走了 reference 模式并丢弃真正的首尾帧，
-    // 视频退化为「无构图锁」的纯文生视频。现在以行内首尾帧为准，误塞数据天然被忽略。
-    const hasExplicitFrames = agnesReferencePriority(row);
+    // Agnes 视频 reference 模式需「角色定妆照/服装 + 场景」锁一致性；
+    // 前端经典模式误把首尾帧塞进 reference_image_urls，导致服装漂移。
+    // 这里对 Agnes 协议自动解析分镜的角色服装图+场景图，覆盖前端传的首尾帧。
     if (row.storyboard_id) {
-      let protocol = 'openai';
-      try { protocol = videoClient.resolveVideoProtocol(config); } catch (_) {}
-      if (protocol === 'agnes') {
-        if (hasExplicitFrames) {
-          const droppedDbRefs = reference_urls;
-          reference_urls = null;
-          agnesRefItems = null;
-          log.info('[Agnes视频] 检测到显式首/尾帧，走 keyframe 模式锁定构图，跳过角色参考图注入', {
-            videoGenId,
-            storyboard_id: row.storyboard_id,
-            has_first_frame: !!row.first_frame_url,
-            has_last_frame: !!row.last_frame_url,
-            has_image_url: !!row.image_url,
-            dropped_db_reference_urls: Array.isArray(droppedDbRefs) ? droppedDbRefs.length : 0,
-          });
-        } else {
-          const autoItems = resolveStoryboardVideoReferences(db, row.storyboard_id);
-          if (autoItems.length > 0) {
-            // 角色定妆图在前、场景图在后 → 便于 prompt 用 <Picture 1..k> 指代
-            agnesRefItems = autoItems.slice(0, 5);
-            reference_urls = agnesRefItems.map((it) => it.ref);
-            log.info('[Agnes视频] 无首尾帧，已注入分镜角色服装图+场景图 reference', {
-              videoGenId, storyboard_id: row.storyboard_id, ref_count: reference_urls.length,
-              kinds: agnesRefItems.map((it) => it.kind).join(','),
-            });
+          let protocol = 'openai';
+          try { protocol = videoClient.resolveVideoProtocol(config); } catch (_) {}
+          if (protocol === 'agnes') {
+            const autoItems = resolveStoryboardVideoReferences(db, row.storyboard_id);
+            // 先判定是否应走 keyframe（有首/尾帧则优先）：
+            //   首帧图在 imageService 阶段已用角色定妆照+四视图+场景图锁好角色与场景，
+            //   keyframe 模式可同时传首尾帧 → 构图/机位/角色/场景全部从首帧继承，效果最稳。
+            //   仅当分镜完全没有首/尾帧时，才用角色服装图+场景图走 reference 兜底。
+            const preferKeyframe = agnesReferencePriority(row);
+            if (!preferKeyframe && autoItems.length > 0) {
+              // 角色定妆图在前、场景图在后 → 便于 prompt 用 <Picture 1..k> 指代
+              agnesRefItems = autoItems.slice(0, 5);
+              reference_urls = agnesRefItems.map((it) => it.ref);
+              log.info('[Agnes视频] 无首尾帧，回退 reference 模式（角色服装图+场景图）', {
+                videoGenId, storyboard_id: row.storyboard_id, ref_count: reference_urls.length,
+                kinds: agnesRefItems.map((it) => it.kind).join(','),
+              });
+            } else if (preferKeyframe) {
+              // 有首/尾帧 → 保持 keyframe，不覆盖 reference（首帧即最强一致性锚点）
+              agnesRefItems = null;
+              reference_urls = null;
+              log.info('[Agnes视频] 有首尾帧，优先 keyframe 模式（首帧锁构图+场景+角色，丢弃 reference 覆盖）', {
+                videoGenId, storyboard_id: row.storyboard_id,
+                has_first_frame: !!row.first_frame_url, has_last_frame: !!row.last_frame_url, has_image: !!row.image_url,
+              });
+            }
           }
         }
-      }
-    }
-    // 优先使用分镜自身的镜头时长（storyboard.duration），其次用 video_generations.duration
+        // 优先使用分镜自身的镜头时长（storyboard.duration），其次用 video_generations.duration
     let effectiveDuration = row.duration || null;
     if (row.storyboard_id) {
       const sb = db.prepare('SELECT duration FROM storyboards WHERE id = ?').get(row.storyboard_id);
@@ -394,6 +402,117 @@ async function processVideoGeneration(db, log, videoGenId) {
       } catch (_) {}
     }
     const rowForAspect = { ...row, aspect_ratio: aspectForVideo || row.aspect_ratio };
+
+    // ── Agnes 长视频分段 ──────────────────────────────────────────────
+    // Agnes 2.5 上游单次最多 12 秒。>12 秒的请求拆成多段顺序生成，
+    // 每段把上一段的尾帧抽出来作为本段首帧（keyframe 锁构图），最后 ffmpeg 拼成一条。
+    // 这是 dsh-agnes-media 插件能「出完整视频」的核心机制之一。
+    // 仅对 Agnes 生效；其他 provider 走原来的单次生成路径。
+    let agnesProtocol = 'openai';
+    try { agnesProtocol = videoClient.resolveVideoProtocol(config); } catch (_) {}
+    const agnesChunks = agnesProtocol === 'agnes'
+      ? videoClient.planAgnesChunks(effectiveDuration || 5)
+      : [effectiveDuration];
+    if (agnesChunks.length > 1) {
+      log.info('[Agnes 分段] 长视频拆段', {
+        video_gen_id: videoGenId, total: effectiveDuration, chunks: agnesChunks,
+      });
+      const chunkFiles = [];
+      const tempDir = path.join(require('os').tmpdir(), 'agnes-video-chunks', String(videoGenId));
+      try {
+        if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+        let carryFirstFrame = null; // 上一段尾帧 data URI
+        for (let i = 0; i < agnesChunks.length; i++) {
+          const chunkSeconds = agnesChunks[i];
+          const chunkResult = await videoClient.callVideoApi(db, log, {
+            prompt: row.prompt,
+            model: row.model,
+            duration: chunkSeconds,
+            aspect_ratio: rowForAspect.aspect_ratio,
+            resolution: row.resolution,
+            seed: row.seed != null ? Number(row.seed) + i : undefined, // 递增 seed，段间有细微变化
+            camera_fixed: row.camera_fixed,
+            watermark: row.watermark,
+            provider: row.provider,
+            drama_id: row.drama_id,
+            storyboard_id: row.storyboard_id || undefined,
+            image_url: row.image_url,
+            // 后续段用上一段尾帧作为首帧；参考素材与首帧互斥，此时丢弃 reference
+            first_frame_url: carryFirstFrame || (i === 0 ? row.first_frame_url : null),
+            last_frame_url: i === agnesChunks.length - 1 ? row.last_frame_url : null,
+            reference_urls: carryFirstFrame ? null : reference_urls,
+            agnes_ref_items: carryFirstFrame ? null : agnesRefItems,
+            files_base_url: filesBaseUrl,
+            storage_local_path: storageLocalPath,
+            video_gen_id: videoGenId,
+          });
+          if (chunkResult.error) throw new Error(`第${i + 1}/${agnesChunks.length}段失败: ${chunkResult.error}`);
+          let chunkUrl = chunkResult.video_url;
+          let chunkTaskId = chunkResult.task_id;
+          if (!chunkUrl && chunkTaskId) {
+            const poll = await videoClient.pollVideoTask(
+              db, log, videoGenId, chunkTaskId, config,
+              600, 3000 // 单段最多 30 分钟
+            );
+            if (poll.error) throw new Error(`第${i + 1}/${agnesChunks.length}段轮询失败: ${poll.error}`);
+            chunkUrl = poll.video_url;
+          }
+          const resolved = resolveRemoteVideoUrl(chunkUrl, '分段未返回视频地址');
+          if (!resolved.ok) throw new Error(`第${i + 1}/${agnesChunks.length}段无有效视频: ${resolved.error}`);
+          // 下载到本地临时目录
+          const chunkFile = path.join(tempDir, `chunk_${i}.mp4`);
+          const dl = await fetch(resolved.video_url);
+          if (!dl.ok) throw new Error(`第${i + 1}/${agnesChunks.length}段下载失败: HTTP ${dl.status}`);
+          fs.writeFileSync(chunkFile, Buffer.from(await dl.arrayBuffer()));
+          chunkFiles.push(chunkFile);
+          log.info('[Agnes 分段] 段完成', { video_gen_id: videoGenId, index: i, chunks: agnesChunks.length });
+          // 抽取尾帧给下一段
+          if (i < agnesChunks.length - 1) {
+            carryFirstFrame = videoClient.extractAgnesTailFrameAsDataUri(chunkFile, log, videoGenId);
+            if (!carryFirstFrame) {
+              log.warn('[Agnes 分段] 尾帧抽取失败，下一段退化为无首帧（连续性可能下降）', { video_gen_id: videoGenId, index: i });
+            }
+          }
+        }
+        // ffmpeg 拼接所有段（用 videoMergeService 的 concat，失败时自动重编码降级）
+        const ffmpeg = require('../adapters/media/ffmpeg');
+        const mergedPath = path.join(tempDir, 'merged.mp4');
+        const concat = ffmpeg.concatVideos(chunkFiles, mergedPath, { overwrite: true, log, audio: false });
+        if (!concat.ok || !fs.existsSync(mergedPath)) {
+          throw new Error('分段视频拼接失败（ffmpeg concat），请检查 ffmpeg 与分段编码一致性');
+        }
+        // 上传到 storage 正式目录
+        const loadConfig = require('../config').loadConfig;
+        const cfgMerge = loadConfig();
+        const storagePath = path.isAbsolute(cfgMerge.storage?.local_path)
+          ? cfgMerge.storage.local_path
+          : path.join(process.cwd(), cfgMerge.storage?.local_path || './data/storage');
+        const projectSubdir = storageLayout.getProjectStorageSubdir(db, row.drama_id);
+        const { dir, relPrefix } = resolveVideosDir(storagePath, projectSubdir);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const finalName = `vg_${videoGenId}_${randomUUID().slice(0, 8)}.mp4`;
+        const finalPath = path.join(dir, finalName);
+        fs.copyFileSync(mergedPath, finalPath);
+        const localPath = `${relPrefix}/${finalName}`.replace(/\\/g, '/');
+        const now2 = new Date().toISOString();
+        const staticBase = String(cfgMerge.storage?.base_url || '').replace(/\/$/, '');
+        const videoUrl = staticBase ? `${staticBase}/${localPath}` : localPath;
+        db.prepare('UPDATE video_generations SET status = ?, video_url = ?, local_path = ?, completed_at = ?, updated_at = ? WHERE id = ?')
+          .run('completed', videoUrl, localPath, now2, now2, videoGenId);
+        if (row.storyboard_id) {
+          db.prepare('UPDATE storyboards SET video_url = ?, local_path = ?, updated_at = ? WHERE id = ?')
+            .run(videoUrl, localPath, now2, row.storyboard_id);
+        }
+        if (row.task_id) taskService.updateTaskResult(db, row.task_id, { video_generation_id: videoGenId, video_url: videoUrl, status: 'completed' });
+        log.info('[Agnes 分段] 拼接完成', { video_gen_id: videoGenId, chunks: agnesChunks.length, local_path: localPath });
+        return;
+      } catch (chunkErr) {
+        log.error('[Agnes 分段] 失败，回退单次生成', { video_gen_id: videoGenId, error: chunkErr.message });
+        // 分段链任何一步失败 → 清理临时文件，回退到原来的单次生成路径
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+      }
+    }
+
     const result = await videoClient.callVideoApi(db, log, {
       prompt: row.prompt,
       model: row.model,
@@ -638,12 +757,94 @@ async function resumeVideoPolling(db, log, videoGenId) {
   }
 }
 
+/**
+ * 创建一条视频生成记录并异步启动生成。
+ * 路由 POST /videos 与一键成片流水线共用，避免两处 INSERT 字段漂移。
+ * @param {object} body 与 POST /videos 请求体一致
+ * @returns {{id:number, task_id:number, status:string}}
+ */
+function createGeneration(db, log, body = {}) {
+  const task = taskService.createTask(db, log, 'video_generation', String(body.drama_id || ''));
+  const now = new Date().toISOString();
+  const dramaId = Number(body.drama_id) || 0;
+  const storyboardId = body.storyboard_id != null ? Number(body.storyboard_id) : null;
+  // provider 仅用于记录/展示。前端（FilmCreate.vue / FreeCreate.vue）的 videosAPI.create
+  // 都不传 provider，历史上这里硬编码 'chatfire' 导致统计失真；改为按当前默认视频配置推断真实 provider。
+  let provider = body.provider;
+  if (!provider) {
+    try {
+      const cfgVideo = videoClient.getDefaultVideoConfig(db);
+      provider = (cfgVideo && (cfgVideo.provider || cfgVideo.ai_provider)) || 'openai';
+    } catch (_) {
+      provider = 'openai';
+    }
+  }
+  let prompt = body.prompt || '';
+  const style = (body.style || '').toString().trim();
+  if (style) {
+    const baseLower = String(prompt || '').toLowerCase();
+    const styleLower = style.toLowerCase();
+    if (!baseLower.includes(styleLower)) {
+      prompt = prompt ? `${prompt}. Style: ${style}` : `Style: ${style}`;
+    }
+  }
+  const model = body.model ?? null;
+  const duration = body.duration ?? null;
+  // 画幅：请求体归一化后写入 DB；未传则从 drama.metadata 读取并同样归一化
+  let aspectRatio = null;
+  if (body.aspect_ratio != null && String(body.aspect_ratio).trim() !== '') {
+    aspectRatio = videoClient.normalizeAspectRatioForApi(body.aspect_ratio);
+  }
+  if (!aspectRatio && dramaId) {
+    try {
+      const dramaRow = db.prepare('SELECT metadata FROM dramas WHERE id = ? AND deleted_at IS NULL').get(dramaId);
+      if (dramaRow && dramaRow.metadata) {
+        const meta = typeof dramaRow.metadata === 'string' ? JSON.parse(dramaRow.metadata) : dramaRow.metadata;
+        if (meta && meta.aspect_ratio) aspectRatio = videoClient.normalizeAspectRatioForApi(meta.aspect_ratio);
+      }
+    } catch (_) {}
+  }
+  const resolution = body.resolution ?? null;
+  const seed = body.seed != null ? Number(body.seed) : null;
+  const cameraFixed = body.camera_fixed != null ? (body.camera_fixed ? 1 : 0) : null;
+  const watermark = body.watermark != null ? (body.watermark ? 1 : 0) : 0;
+  const imageUrl = body.image_url ?? null;
+  // 首尾帧：支持 URL 或本地路径
+  const firstFrameUrl = body.first_frame_url ?? body.first_frame_local_path ?? null;
+  const lastFrameUrl = body.last_frame_url ?? body.last_frame_local_path ?? null;
+  // 多图模式：JSON 数组
+  const refImagesJson =
+    body.reference_image_urls && Array.isArray(body.reference_image_urls)
+      ? JSON.stringify(body.reference_image_urls.slice(0, 10))
+      : null;
+  db.prepare(
+    `INSERT INTO video_generations (drama_id, storyboard_id, provider, prompt, model, duration, aspect_ratio, resolution, seed, camera_fixed, watermark, image_url, first_frame_url, last_frame_url, reference_image_urls, status, task_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?)`
+  ).run(dramaId, storyboardId, provider, prompt, model, duration, aspectRatio, resolution, seed, cameraFixed, watermark, imageUrl, firstFrameUrl, lastFrameUrl, refImagesJson, task.id, now, now);
+  const videoGenId = db.prepare('SELECT last_insert_rowid() as id').get().id;
+  setImmediate(() => {
+    processVideoGeneration(db, log, videoGenId).catch(err => {
+      log.error('processVideoGeneration failed', { videoGenId, error: err.message, stack: err.stack });
+      const t = new Date().toISOString();
+      try {
+        db.prepare('UPDATE video_generations SET status = ?, error_msg = ?, updated_at = ? WHERE id = ?')
+          .run('failed', err.message, t, videoGenId);
+      } catch (_) {
+        db.prepare('UPDATE video_generations SET status = ?, updated_at = ? WHERE id = ?').run('failed', t, videoGenId);
+      }
+      if (task.id) taskService.updateTaskError(db, task.id, err.message);
+    });
+  });
+  return { id: videoGenId, task_id: task.id, status: 'processing' };
+}
+
 module.exports = {
   list,
   getById,
   deleteById,
   processVideoGeneration,
+  createGeneration,
   resolveStoryboardVideoReferences,
-  resumeVideoPolling,
   agnesReferencePriority,
+  resumeVideoPolling,
 };

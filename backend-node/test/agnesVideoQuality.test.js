@@ -71,13 +71,16 @@ test('adaptPromptForAgnes: 超长提示词按子句丢弃低价值描述，保�
   assert.ok(!out.includes('不安'), '低价值的情绪/氛围子句应被优先丢弃');
 });
 
-test('mapResolutionToAgnesSize: 常见档位映射', () => {
-  assert.strictEqual(mapResolutionToAgnesSize('480p'), '480P');
-  assert.strictEqual(mapResolutionToAgnesSize('540p'), '540P');
+test('mapResolutionToAgnesSize: 官方有效档位仅 720P，其余一律回退（实测）', () => {
+  // 2026-11 实测：Agnes valid_sizes 仅 ['720P']，其余档位（480P/1080P/1440P/2160P）
+  // 直接提交均 400。旧测试期望 480p→480P 直通是基于未实测的假设，已按实测修正。
   assert.strictEqual(mapResolutionToAgnesSize('720p'), '720P');
-  assert.strictEqual(mapResolutionToAgnesSize('1080p'), '1080P');
-  assert.strictEqual(mapResolutionToAgnesSize('2k'), '1440P');
-  assert.strictEqual(mapResolutionToAgnesSize('4k'), '2160P');
+  assert.strictEqual(mapResolutionToAgnesSize('720P'), '720P');
+  assert.strictEqual(mapResolutionToAgnesSize('480p'), '720P');
+  assert.strictEqual(mapResolutionToAgnesSize('540p'), '720P');
+  assert.strictEqual(mapResolutionToAgnesSize('1080p'), '720P');
+  assert.strictEqual(mapResolutionToAgnesSize('2k'), '720P');
+  assert.strictEqual(mapResolutionToAgnesSize('4k'), '720P');
 });
 
 test('mapResolutionToAgnesSize: 缺失/非法值回退 720P', () => {

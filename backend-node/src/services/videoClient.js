@@ -4,6 +4,8 @@ const path = require('path');
 const aiConfigService = require('./aiConfigService');
 let sharp; try { sharp = require('sharp'); } catch (_) { sharp = null; }
 const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService');
+const { spawnSync } = require('child_process');
+const { randomUUID } = require('crypto');
 const {
   clampToGeminiImageAspectRatio,
   clampToViduAspectRatio,
@@ -1686,13 +1688,14 @@ function adaptPromptForAgnes(rawPrompt, mode, log, video_gen_id) {
   //    注意两点：
   //    - 用贪婪匹配整句删净（惰性匹配只删标签、留下内容，达不到清预算的目的）；
   //    - 锚点用 lookbehind 断言而非直接消费，否则连续子句会因前一子句吃掉句号而漏删。
-  p = p.replace(/(?:^|(?<=[。；，、]))\s*(?:配乐|音效|情绪强度|时长|镜头标题)[：:][^。]*(?:。|$)/g, '。');
+  //    解说旁白/旁白属配音内容，Agnes 视频无音轨，同样整体删除（2026-12 补）
+  p = p.replace(/(?:^|(?<=[。；，、]))\s*(?:配乐|音效|解说旁白|旁白|情绪强度|时长|镜头标题)[：:][^。]*(?:。|$)/g, '。');
 
   // 1.5) 子句级超限裁剪：若剥离标签/括注后估算仍超 500 字，先按「子句」整体丢弃低价值内容
   //      （氛围/情绪/景别/镜头角度），保住 场景/动作/结果/运镜/风格。
   //      必须在剥标签前做——标签是判断子句语义的唯一依据，剥掉后就无法区分
   //      "不安。" 是情绪还是动作描述了。
-  const ALL_LABELS = '(?:场景|镜头标题|动作|结果|景别|镜头角度|运镜|氛围|情绪|音效|时长|风格|配乐|情绪强度)';
+  const ALL_LABELS = '(?:场景|镜头标题|动作|结果|景别|镜头角度|运镜|氛围|情绪|音效|时长|风格|配乐|情绪强度|解说旁白|旁白)';
   const LABELED_CLAUSE_START = new RegExp(`(?<=[。；，、])\\s*(?=${ALL_LABELS}[:：])`);
   const LOW_VALUE_CLAUSE = /^\s*(?:氛围|情绪|景别|镜头角度)[：:]/;
   const cleanClauseLen = (s) => s
@@ -1769,18 +1772,18 @@ async function agnesFrameDiffRatio(bufA, bufB, log, video_gen_id) {
  * 这里把 DB 里的分辨率（'480p'/'720p'/'1080p'/'2k'/'4k' 等）映射为档位；
  * 不在白名单内或缺失时回退官方默认 '720P'。
  */
-const AGNES_VIDEO_SIZES = ['480P', '540P', '720P', '1080P', '1440P', '2160P'];
+// 官方 valid_sizes 实测仅 ['720P']（2026-11 实测 400 报错回传），其余档位一律回退 720P
+const AGNES_VIDEO_SIZES = ['720P'];
 function mapResolutionToAgnesSize(resolution) {
   const s = String(resolution || '').trim().toLowerCase();
   if (!s) return '720P';
-  if (/^\d+p$/.test(s)) {
-    const up = s.toUpperCase();
-    if (AGNES_VIDEO_SIZES.includes(up)) return up;
-    return '720P';
-  }
-  if (s === '2k') return '1440P';
-  if (s === '4k') return '2160P';
-  return '720P';
+  // 2k/4k 先归一成档位字符串，再统一走白名单校验——否则 1440P/2160P 会绕过校验发给
+  // 上游直接 400（官方 valid_sizes 实测仅 ['720P']，2026-11 实测报错回传）。
+  let up = '';
+  if (/^\d+p$/.test(s)) up = s.toUpperCase();
+  else if (s === '2k') up = '1440P';
+  else if (s === '4k') up = '2160P';
+  return AGNES_VIDEO_SIZES.includes(up) ? up : '720P';
 }
 
 /**
@@ -1789,6 +1792,61 @@ function mapResolutionToAgnesSize(resolution) {
  * mode: text / keyframe (first_frame/last_frame) / reference (images数组)
  * reference 和 keyframe 互斥；角色一致性优先用 reference 模式
  */
+/**
+ * Agnes 2.5 上游单次生成时长上限（秒）。与 dsh-agnes-media 插件对齐：
+ * 超过 12 秒的请求上游会拒绝（或静默截断），必须拆成多段再拼接。
+ */
+const AGNES_MAX_CHUNK_SECONDS = 12;
+
+/**
+ * 将总时长拆成若干段（每段 <= AGNES_MAX_CHUNK_SECONDS）。
+ * 采用均分而非「12 + 余数」，避免出现 2~3 秒的尾段（尾帧接续时视为 glitch）。
+ * 例：15→[8,7]、20→[10,10]、30→[10,10,10]、12→[12]。
+ * @param {number} totalSeconds
+ * @returns {number[]}
+ */
+function planAgnesChunks(totalSeconds) {
+  const total = Math.max(4, Math.round(Number(totalSeconds) || 5));
+  if (total <= AGNES_MAX_CHUNK_SECONDS) return [total];
+  const chunks = Math.ceil(total / AGNES_MAX_CHUNK_SECONDS);
+  const base = Math.floor(total / chunks);
+  const remainder = total % chunks;
+  const out = [];
+  for (let i = 0; i < chunks; i++) out.push(base + (i < remainder ? 1 : 0));
+  return out.filter((n) => n > 0);
+}
+
+/**
+ * 从本地视频文件抽取最后一帧，保存为临时 jpg（Data URI），
+ * 作为下一段 Agnes 视频的「首帧」，保证长视频跨段画面连续。
+ * @returns {string|null} data:image/jpeg;base64,... 或 null（无 ffmpeg/失败）
+ */
+function extractAgnesTailFrameAsDataUri(videoPath, log, videoGenId) {
+  try {
+    const { getFfmpegPath, hasLocalFfmpeg } = require('../utils/ffmpegPath');
+    if (!videoPath || !fs.existsSync(videoPath) || !hasLocalFfmpeg()) return null;
+    const ffmpeg = getFfmpegPath();
+    const outJpg = videoPath + '.tail-' + randomUUID().slice(0, 8) + '.jpg';
+    const r = spawnSync(
+      ffmpeg,
+      ['-y', '-sseof', '-0.1', '-i', videoPath, '-frames:v', '1', '-q:v', '2', outJpg],
+      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }
+    );
+    if (r.status !== 0 || !fs.existsSync(outJpg)) {
+      try { fs.unlinkSync(outJpg); } catch (_) {}
+      log.warn('[Agnes 分段] 尾帧抽取失败', { video_gen_id: videoGenId, stderr: (r.stderr || '').slice(-300) });
+      return null;
+    }
+    const buf = fs.readFileSync(outJpg);
+    try { fs.unlinkSync(outJpg); } catch (_) {}
+    if (buf.length > 4 * 1024 * 1024) return null;
+    return 'data:image/jpeg;base64,' + buf.toString('base64');
+  } catch (e) {
+    log.warn('[Agnes 分段] 尾帧抽取异常', { video_gen_id: videoGenId, error: e.message });
+    return null;
+  }
+}
+
 async function callAgnesVideoApi(config, log, opts) {
   const {
     prompt, model: preferredModel, duration, aspect_ratio, resolution, seed,
@@ -1918,7 +1976,9 @@ async function callAgnesVideoApi(config, log, opts) {
     }
   }
   // text 模式：无任何媒体字段（body 保持初始的 mode='text'）
-  body.aspect_ratio = ar;
+  // Agnes 2.5 实测：keyframe 模式禁止传 aspect_ratio（400: keyframe 模式不能设置
+  // aspect_ratio，输出宽高比跟随输入图片）。首帧本身已锁定画幅，故 keyframe 下不写此字段。
+  if (body.mode !== 'keyframe') body.aspect_ratio = ar;
   // 先清洗原始 prompt（剥离分镜表标签/摄影括注），再在 reference 模式前置 <Picture N> 引用。
   // 顺序很重要：若先加前缀再清洗，「场景/风格:」等标签规则可能误伤前缀文本。
   const cleanedPrompt = adaptPromptForAgnes(prompt, body.mode, log, video_gen_id) || (prompt || '');
@@ -1941,23 +2001,31 @@ async function callAgnesVideoApi(config, log, opts) {
 
   const { withRateLimitRetry } = require('../utils/rateLimitRetry');
   const { acquireAgnesSlot, applyAgnesCooldown } = require('../utils/agnesRateLimiter');
+  const { postJSONWithTimeout } = require('./aiClient');
   let agnes429Streak = 0;
-  const res = await withRateLimitRetry(async () => {
-    // 官方 tokenplan：视频模型 TokenPlan 实际 RPM = 5（default 仅 1），
-    // 创建任务前先按官方 RPM 主动排队，避免 503/429（历史报错 `Agnes视频请求失败: 503` ×9）
-    await acquireAgnesSlot({ kind: 'video', log, tag: `agnes-video:${model}` });
-    const attemptRes = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (config.api_key || '') },
-      body: JSON.stringify(body),
-    });
-    const attemptRaw = await attemptRes.text();
-    if (attemptRes.status === 429) {
-      agnes429Streak += 1;
-      applyAgnesCooldown(agnes429Streak, { log, tag: `agnes-video:${model}` });
-    }
-    return { status: attemptRes.status, text: attemptRaw };
-  }, { log, tag: `agnes-video:${model}`, maxRetries: 4, baseDelayMs: 60000, maxDelayMs: 180000 });
+    const res = await withRateLimitRetry(async () => {
+      // 视频线按最保守的 default 档（Agnes 免费/普通 key 实际 RPM = 1）排队：
+      // 旧实现按 tokenplan（实际 5）算间隔，免费 key 上等于 5 倍超速，批量提交时
+      // 上游直接返回 video_queue_full 503（历史日志 ×3 → 整集跳过）。对齐 dsh-agnes-media
+      // 插件「单并发、串行提交」的策略，用 default 档把间隔拉到 ~63s，从源头避开队列满。
+      // 只作用于视频线，文本/图片线的节流逻辑不变。
+      await acquireAgnesSlot({ kind: 'video', plan: 'default', log, tag: `agnes-video:${model}` });
+      // 视频请求 body 含首尾帧 base64（各可达数 MB），undici/fetch 大包体易挂起后报模糊的
+      // fetch failed（历史多次、且与图片接口带多参考图失败同型）。改用与图片接口一致的
+      // postJSONWithTimeout（Node http(s) + 10 分钟超时），彻底绕开 fetch 大包体问题。
+      const attemptRes = await postJSONWithTimeout(
+        url,
+        { Authorization: 'Bearer ' + (config.api_key || '') },
+        body,
+        600000
+      );
+      const attemptRaw = attemptRes.raw || '';
+      if (attemptRes.statusCode === 429) {
+        agnes429Streak += 1;
+        applyAgnesCooldown(agnes429Streak, { log, tag: `agnes-video:${model}` });
+      }
+      return { status: attemptRes.statusCode, text: attemptRaw };
+    }, { log, tag: `agnes-video:${model}`, maxRetries: 4, baseDelayMs: 60000, maxDelayMs: 180000 });
   const raw = res ? res.text : '';
   const respStatus = res ? res.status : 0;
   log.info('Agnes视频原始响应', { video_gen_id, status: respStatus, raw: raw.slice(0, 1000) });
@@ -4137,6 +4205,10 @@ async function callVideoApi(db, log, opts) {
       first_frame_url: opts.first_frame_url, last_frame_url: opts.last_frame_url,
       reference_urls: opts.reference_urls, files_base_url: opts.files_base_url,
       storage_local_path: opts.storage_local_path, video_gen_id: opts.video_gen_id,
+      // Agnes reference 模式用带语义标签的素材清单生成 <Picture N> 前缀。
+      // videoService 已构造并传入，但历史实现在此分支漏传 → 前缀恒为空，
+      // prompt 里的「参考图 1/2」指代全部失效，角色一致性明显下降。
+      agnes_ref_items: opts.agnes_ref_items,
     });
     _recordVideoCost();
     return _r;
@@ -4906,6 +4978,9 @@ module.exports = {
   callMiniMaxVideoApi,
   adaptPromptForAgnes,
   buildAgnesPictureReferencePrefix,
+  planAgnesChunks,
+  extractAgnesTailFrameAsDataUri,
+  AGNES_MAX_CHUNK_SECONDS,
   agnesFrameDiffRatio,
   mapResolutionToAgnesSize,
   resolveImageToBuffer,
