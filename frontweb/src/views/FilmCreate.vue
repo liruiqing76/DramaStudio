@@ -215,7 +215,7 @@
                   </el-button>
                   <el-button plain @click="showNovelImport = true">
                     <el-icon><DocumentAdd /></el-icon>
-                    {{ $t('t046') }}
+                    小说创作 / 导入
                   </el-button>
                 </div>
               </div>
@@ -1836,6 +1836,7 @@
             <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
               <span style="font-size:13px;color:#606266">多套服装（{{ charOutfits.length }} 套）</span>
               <el-button size="small" type="primary" plain @click="onOutfitCreate">+ 添加服装</el-button>
+              <span style="font-size:12px;color:#909399">默认造型会同时用于后续分镜提示词和角色参考图</span>
             </div>
             <div v-if="charOutfitsLoading" style="color:#909399;font-size:12px">加载中...</div>
             <div v-for="o in charOutfits" :key="o.id" style="border:1px solid #ebeef5;border-radius:6px;padding:10px;margin-bottom:8px">
@@ -2713,11 +2714,60 @@
       </template>
     </el-dialog>
 
-    <!-- P1-2: 导入小说弹窗 -->
-    <el-dialog v-model="showNovelImport" :title="$t('t487')" width="600px" @close="novelImportReset">
+    <!-- 小说创作 / 导入弹窗 -->
+    <el-dialog v-model="showNovelImport" title="小说创作与导入" width="760px" @close="novelDialogClose">
       <div class="novel-import-dialog">
-        <p style="color:#6b7280;font-size:13px;margin-bottom:12px">{{ $t('t488') }}</p>
+        <p style="color:#6b7280;font-size:13px;margin-bottom:12px">
+          可先由 AI 创作整本小说、逐章修改，再自动改编为分集剧本；也可直接导入已有小说文本。
+        </p>
         <el-tabs v-model="novelImportMode">
+          <el-tab-pane label="AI 写小说" name="write">
+            <el-form label-width="92px" size="small">
+              <el-form-item label="小说标题">
+                <el-input v-model="novelWriteTitle" placeholder="如：雾港来信（可留空由 AI 生成）" />
+              </el-form-item>
+              <el-form-item label="故事方向" required>
+                <el-input
+                  v-model="novelWritePremise"
+                  type="textarea"
+                  :rows="4"
+                  placeholder="人物、核心冲突、想要的氛围和结局方向"
+                />
+              </el-form-item>
+              <el-form-item label="章节与字数">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                  <el-input-number v-model="novelWriteChapterCount" :min="1" :max="12" />
+                  <span>章，每章约</span>
+                  <el-input-number v-model="novelWriteWordsPerChapter" :min="800" :max="4000" :step="200" />
+                  <span>字</span>
+                </div>
+              </el-form-item>
+              <el-form-item>
+                <el-button
+                  type="primary"
+                  :loading="novelWriting"
+                  :disabled="!novelWritePremise.trim()"
+                  @click="onWriteNovel"
+                >生成小说</el-button>
+                <span style="margin-left:10px;color:#909399">先生成大纲，再逐章创作，避免整本截断和跑偏。</span>
+              </el-form-item>
+            </el-form>
+            <div v-if="novelWriteChapters.length" class="novel-write-result" style="margin-top:12px">
+              <div style="font-weight:600;margin-bottom:8px">小说章节（可直接修改后改编）</div>
+              <div
+                v-for="(chapter, index) in novelWriteChapters"
+                :key="chapter.index || index"
+                style="border:1px solid #ebeef5;border-radius:6px;padding:10px;margin-bottom:10px"
+              >
+                <el-input v-model="chapter.title" size="small" style="margin-bottom:8px" />
+                <el-input
+                  v-model="chapter.content"
+                  type="textarea"
+                  :autosize="{ minRows: 4, maxRows: 10 }"
+                />
+              </div>
+            </div>
+          </el-tab-pane>
           <el-tab-pane :label="$t('t489')" name="text">
             <el-input
               v-model="novelText"
@@ -2740,7 +2790,11 @@
             <div v-if="novelFileName" style="margin-top:8px;font-size:13px;color:#409eff">{{ $t('t494') }}{{ novelFileName }}</div>
           </el-tab-pane>
         </el-tabs>
-        <div class="novel-import-options" style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <div
+          v-if="novelImportMode !== 'write'"
+          class="novel-import-options"
+          style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap"
+        >
           <div style="display:flex;align-items:center;gap:6px;font-size:13px">
             <span>{{ $t('t495') }}</span>
             <el-input-number v-model="novelMaxChapters" :min="1" :max="20" size="small" style="width:100px" />
@@ -2750,7 +2804,14 @@
       </div>
       <template #footer>
         <el-button @click="showNovelImport = false">{{ $t('t304') }}</el-button>
-        <el-button type="primary" :loading="novelImporting" @click="onImportNovel">{{ $t('t497') }}</el-button>
+        <el-button
+          v-if="novelImportMode === 'write'"
+          type="primary"
+          :loading="novelAdapting"
+          :disabled="novelWriteChapters.length === 0"
+          @click="onAdaptNovelToScripts"
+        >转为分集剧本</el-button>
+        <el-button v-else type="primary" :loading="novelImporting" @click="onImportNovel">{{ $t('t497') }}</el-button>
       </template>
     </el-dialog>
 
@@ -2795,6 +2856,7 @@ import { imagesAPI } from '@/api/images'
 import { videosAPI } from '@/api/videos'
 import { oneClickAPI } from '@/api/oneClick'
 import { storyboardsAPI } from '@/api/storyboards'
+import { novelAPI } from '@/api/novels'
 import { uploadAPI } from '@/api/upload'
 import { characterLibraryAPI } from '@/api/characterLibrary'
 import { sceneLibraryAPI } from '@/api/sceneLibrary'
@@ -2858,13 +2920,20 @@ const selectableScriptDramas = computed(() => {
 const selectPreviewEpisodeId = ref('')
 // P1-2: 小说导入
 const showNovelImport = ref(false)
-const novelImportMode = ref('text')
+const novelImportMode = ref('write')
 const novelText = ref('')
 const novelFileName = ref('')
 const novelFileContent = ref('')
 const novelMaxChapters = ref(10)
 const novelAiSummarize = ref(false)
 const novelImporting = ref(false)
+const novelWriteTitle = ref('')
+const novelWritePremise = ref('')
+const novelWriteChapterCount = ref(3)
+const novelWriteWordsPerChapter = ref(1200)
+const novelWriting = ref(false)
+const novelWriteChapters = ref([])
+const novelAdapting = ref(false)
 const scriptTitle = ref('')
 const selectedEpisodeId = ref(null)
 /** 保存剧本后用于恢复选中集（后端重插后 id 会变，用 episode_number 匹配） */
@@ -5229,11 +5298,41 @@ watch(
   { deep: true, immediate: true }
 )
 
+const NOVEL_DRAFT_KEY = 'dramastudio_novel_draft_v1'
+
+function saveNovelDraft() {
+  try {
+    localStorage.setItem(NOVEL_DRAFT_KEY, JSON.stringify({
+      title: novelWriteTitle.value,
+      premise: novelWritePremise.value,
+      chapters: novelWriteChapters.value,
+    }))
+  } catch (_) {}
+}
+
+function restoreNovelDraft() {
+  try {
+    const raw = localStorage.getItem(NOVEL_DRAFT_KEY)
+    if (!raw) return
+    const draft = JSON.parse(raw)
+    novelWriteTitle.value = draft.title || ''
+    novelWritePremise.value = draft.premise || ''
+    novelWriteChapters.value = Array.isArray(draft.chapters) ? draft.chapters : []
+  } catch (_) {}
+}
+
+function novelDialogClose() {
+  saveNovelDraft()
+  novelImportReset()
+}
+
 function novelImportReset() {
   novelText.value = ''
   novelFileName.value = ''
   novelFileContent.value = ''
 }
+
+onMounted(restoreNovelDraft)
 
 function onNovelFileChange(file) {
   novelFileName.value = file.name
@@ -5309,6 +5408,95 @@ async function onImportNovel() {
     ElMessage.error(e.message || t('t597'))
   } finally {
     novelImporting.value = false
+  }
+}
+
+async function onWriteNovel() {
+  const premise = novelWritePremise.value.trim()
+  if (!premise) {
+    ElMessage.warning('请先填写故事方向')
+    return
+  }
+  novelWriting.value = true
+  try {
+    const raw = await novelAPI.write({
+      title: novelWriteTitle.value.trim(),
+      premise,
+      chapter_count: novelWriteChapterCount.value,
+      words_per_chapter: novelWriteWordsPerChapter.value,
+      language: 'zh',
+    })
+    const result = raw?.data || raw || {}
+    const chapters = Array.isArray(result.chapters) ? result.chapters : []
+    if (!chapters.length) {
+      ElMessage.warning('AI 未返回有效小说章节')
+      return
+    }
+    if (!novelWriteTitle.value.trim() && result.title) novelWriteTitle.value = result.title
+    novelWriteChapters.value = chapters.map((chapter, index) => ({
+      index: chapter.index || index + 1,
+      title: chapter.title || `第${index + 1}章`,
+      content: chapter.content || chapter.script || '',
+    }))
+    saveNovelDraft()
+    ElMessage.success(`已生成 ${novelWriteChapters.value.length} 章，可直接修改后转为分集剧本`)
+  } catch (e) {
+    ElMessage.error(e.message || '小说创作失败')
+  } finally {
+    novelWriting.value = false
+  }
+}
+
+async function onAdaptNovelToScripts() {
+  const chapters = novelWriteChapters.value
+    .map((chapter, index) => ({
+      index: index + 1,
+      title: (chapter.title || '').trim() || `第${index + 1}章`,
+      content: (chapter.content || '').trim(),
+    }))
+    .filter((chapter) => chapter.content)
+  if (!chapters.length) {
+    ElMessage.warning('至少保留一章有效小说正文')
+    return
+  }
+
+  novelAdapting.value = true
+  try {
+    saveNovelDraft()
+    const raw = await novelAPI.adapt({
+      title: novelWriteTitle.value.trim(),
+      chapters,
+    })
+    const result = raw?.data || raw || {}
+    const episodes = Array.isArray(result.episodes) ? result.episodes : []
+    if (!episodes.length) {
+      ElMessage.warning('AI 未返回有效分集剧本')
+      return
+    }
+    const rows = episodes.map((episode, index) => ({
+      episode_number: index + 1,
+      title: episode.title || `第${index + 1}集`,
+      script_content: String(episode.script_content || episode.content || '').trimEnd(),
+      description: null,
+      duration: 0,
+    }))
+    if (store.dramaId && rows.length >= 2) {
+      await dramaAPI.saveEpisodes(store.dramaId, rows)
+      await loadDrama()
+      ElMessage.success(`已将 ${rows.length} 章小说改编为分集剧本`)
+    } else {
+      const plainScript = episodesListToPlainScript(
+        rows.map((row) => ({ title: row.title, script_content: row.script_content }))
+      )
+      store.setScriptContent(plainScript || rows[0]?.script_content || '')
+      ElMessage.success(`已生成 ${rows.length} 集改编剧本`)
+    }
+    showNovelImport.value = false
+    novelImportReset()
+  } catch (e) {
+    ElMessage.error(e.message || '小说改编为剧本失败')
+  } finally {
+    novelAdapting.value = false
   }
 }
 

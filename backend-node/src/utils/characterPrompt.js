@@ -59,6 +59,27 @@ function characterAppearanceText(c) {
   return '';
 }
 
+function resolveCharacterAppearanceText(character, outfit) {
+  if (!outfit) return characterAppearanceText(character);
+  const parts = [
+    outfit.description,
+    outfit.hair_style,
+    outfit.face_shape,
+    outfit.body_type,
+    outfit.skin_tone,
+    outfit.signature_accessory,
+  ].map((value) => String(value || '').trim()).filter(Boolean);
+
+  const seen = new Set(parts);
+  const base = characterAppearanceText(character);
+  for (const clause of base.split(/[，,。；;]/).map((s) => s.trim()).filter(Boolean)) {
+    if (!/疤|痣|胎记|酒窝|牙缝/.test(clause) || seen.has(clause)) continue;
+    seen.add(clause);
+    parts.push(clause);
+  }
+  return parts.length ? parts.join('，') : base;
+}
+
 /**
  * 把角色外貌描述拼成追加到分镜 prompt 的条款。
  * @param {string} prompt - 原始/已润色分镜 prompt
@@ -89,5 +110,6 @@ function injectCharacterAppearance(prompt, characters, opts = {}) {
 module.exports = {
   parseStoryboardCharacterIds,
   characterAppearanceText,
+  resolveCharacterAppearanceText,
   injectCharacterAppearance,
 };

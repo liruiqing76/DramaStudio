@@ -7,6 +7,7 @@ const safeJson = require('../utils/safeJson');
 const { safeParseAIJSON, extractJsonCandidate, repairTruncatedJsonArray, extractFirstArray } = safeJson;
 const loadConfig = require('../config').loadConfig;
 const angleService = require('./angleService');
+const { resolveCharacterAppearanceText } = require('../utils/characterPrompt');
 
 /**
  * 分镜专用 generateText 包装：
@@ -1082,9 +1083,32 @@ async function processStoryboardGeneration(
   const streamVideoRatio = cfg?.style?.default_video_ratio || '16:9';
   let visualContext = { characters: [], scenes: {} };
   try {
-    const characterRows = db.prepare(
-      'SELECT id, name, appearance, polished_prompt FROM characters WHERE drama_id = (SELECT drama_id FROM episodes WHERE id = ?) AND deleted_at IS NULL'
+    const rawCharacterRows = db.prepare(
+      `SELECT c.id, c.name, c.appearance, c.polished_prompt,
+              o.id AS outfit_id, o.description AS outfit_description,
+              o.hair_style AS outfit_hair_style, o.face_shape AS outfit_face_shape,
+              o.body_type AS outfit_body_type, o.skin_tone AS outfit_skin_tone,
+              o.signature_accessory AS outfit_accessory
+       FROM characters c
+       LEFT JOIN character_outfits o
+         ON o.id = c.default_outfit_id AND o.deleted_at IS NULL
+       WHERE c.drama_id = (SELECT drama_id FROM episodes WHERE id = ?)
+         AND c.deleted_at IS NULL`
     ).all(episodeIdNum);
+    const characterRows = rawCharacterRows.map((row) => ({
+      ...row,
+      appearance: resolveCharacterAppearanceText(
+        { appearance: row.appearance },
+        row.outfit_id ? {
+          description: row.outfit_description,
+          hair_style: row.outfit_hair_style,
+          face_shape: row.outfit_face_shape,
+          body_type: row.outfit_body_type,
+          skin_tone: row.outfit_skin_tone,
+          signature_accessory: row.outfit_accessory,
+        } : null
+      ),
+    }));
     const sceneRows = db.prepare(
       'SELECT id, prompt, polished_prompt FROM scenes WHERE episode_id = ? AND deleted_at IS NULL'
     ).all(episodeIdNum);
@@ -1452,9 +1476,32 @@ function generateStoryboard(
     throw new Error('剧本内容为空，请先生成剧集内容');
   }
 
-  const characters = db.prepare(
-    'SELECT id, name, appearance, polished_prompt FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC'
+  const rawCharacters = db.prepare(
+    `SELECT c.id, c.name, c.appearance, c.polished_prompt,
+            o.id AS outfit_id, o.description AS outfit_description,
+            o.hair_style AS outfit_hair_style, o.face_shape AS outfit_face_shape,
+            o.body_type AS outfit_body_type, o.skin_tone AS outfit_skin_tone,
+            o.signature_accessory AS outfit_accessory
+     FROM characters c
+     LEFT JOIN character_outfits o
+       ON o.id = c.default_outfit_id AND o.deleted_at IS NULL
+     WHERE c.drama_id = ? AND c.deleted_at IS NULL
+     ORDER BY c.name ASC`
   ).all(episode.drama_id);
+  const characters = rawCharacters.map((row) => ({
+    ...row,
+    appearance: resolveCharacterAppearanceText(
+      { appearance: row.appearance },
+      row.outfit_id ? {
+        description: row.outfit_description,
+        hair_style: row.outfit_hair_style,
+        face_shape: row.outfit_face_shape,
+        body_type: row.outfit_body_type,
+        skin_tone: row.outfit_skin_tone,
+        signature_accessory: row.outfit_accessory,
+      } : null
+    ),
+  }));
   let characterList = '无角色';
   if (characters.length > 0) {
     characterList = JSON.stringify(characters.map((c) => ({

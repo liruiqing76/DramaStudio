@@ -132,19 +132,17 @@ function routes(db, cfg, log) {
       const { description } = req.body || {};
       if (!description) return response.badRequest(res, 'description 必填');
 
-      const anchors = await anchorService.extractAnchors(description);
-      if (!anchors) {
+      const updated = await outfitService.extractAnchors(req.params.outfitId, description);
+      if (!updated) {
         return response.success(res, { anchors: null, message: 'AI 提取失败，请手动填写' });
       }
-
-      const updated = outfitService.extractAnchors(req.params.outfitId, description);
-      response.success(res, { anchors: updated ? {
+      response.success(res, { anchors: {
         hair_style: updated.hair_style,
         face_shape: updated.face_shape,
         body_type: updated.body_type,
         skin_tone: updated.skin_tone,
         signature_accessory: updated.signature_accessory,
-      } : anchors });
+      } });
     } catch (err) {
       log.error('outfit extract-anchors', { error: err.message });
       if (err.message.includes('不存在')) return response.notFound(res, err.message);

@@ -5,7 +5,13 @@ const imageService = require('./imageService');
 const imageClient = require('./imageClient');
 const storageLayout = require('./storageLayout');
 
-function setupOutfitService(db, log) {
+function setupOutfitService(db, log, deps = {}) {
+  const { setupIdentityAnchorService } = require('./identityAnchorService');
+  const anchorService = setupIdentityAnchorService(db, log, deps);
+  const createAndGenerateImage =
+    typeof deps.createAndGenerateImage === 'function'
+      ? deps.createAndGenerateImage
+      : imageClient.createAndGenerateImage.bind(imageClient);
   const service = {
     /** 创建造型 */
     create(characterId, dramaId, data = {}) {
@@ -44,6 +50,11 @@ function setupOutfitService(db, log) {
         hair_style || null, face_shape || null, body_type || null, skin_tone || null,
         signature_accessory || null, sortOrder, isDefault, now, now
       );
+      if (isDefault === 1) {
+        db.prepare(
+          'UPDATE characters SET default_outfit_id = ?, updated_at = ? WHERE id = ?'
+        ).run(info.lastInsertRowid, now, Number(characterId));
+      }
 
       return this.get(info.lastInsertRowid);
     },
@@ -185,7 +196,7 @@ function setupOutfitService(db, log) {
       // 并行创建三个图片生成任务（不传 character_id，避免覆盖角色主图）
       const views = ['front', 'side', 'back'];
       const tasks = views.map(view => {
-        const imageGen = imageClient.createAndGenerateImage(db, log, {
+        const imageGen = createAndGenerateImage(db, log, {
           drama_id: outfit.drama_id,
           prompt: prompts[view],
           model: options.model || undefined,
@@ -231,7 +242,7 @@ function setupOutfitService(db, log) {
           allDone = false;
           continue;
         }
-        if (taskRow.status === 'success') {
+        if (taskRow.status === 'completed' || taskRow.status === 'success') {
           try {
             const result = JSON.parse(taskRow.result || '{}');
             const field = viewFieldMap[info.view];
@@ -239,6 +250,8 @@ function setupOutfitService(db, log) {
             else if (result.image_url) updates[field] = result.image_url;
           } catch (_) {}
           // 从 pending map 中移除
+          delete taskMap[taskId];
+        } else if (taskRow.status === 'failed' || taskRow.status === 'cancelled') {
           delete taskMap[taskId];
         }
       }
@@ -271,7 +284,6 @@ function setupOutfitService(db, log) {
 
     /** 从描述提取锚点并保存 */
     async extractAnchors(outfitId, description) {
-      const anchorService = require('./identityAnchorService');
       const anchors = await anchorService.extractAnchors(description);
 
       if (!anchors) return null;

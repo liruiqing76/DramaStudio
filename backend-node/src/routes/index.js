@@ -23,6 +23,7 @@ const promptOverridesRoutes = require('./promptOverrides');
 const sceneModelMapRoutes = require('./sceneModelMap');
 const subtitleRoutes = require('./subtitles');
 const outfitRoutes = require('./outfits');
+const novelRoutes = require('./novels');
 const templateRoutes = require('./templates');
 const { costRoutes: costFn } = require('./cost');
 const systemRoutes = require('./system');
@@ -252,6 +253,10 @@ const shop = shopRoutes(db, log);
   // ---------- outfits (角色衣橱系统) ----------
   const outfits = outfitRoutes(db, cfg, log);
   r.use(outfits);
+
+  // ---------- novel writing / adaptation ----------
+  const novels = novelRoutes(db, cfg, log);
+  r.use(novels);
 
   // ---------- props ----------
   r.get('/props/:id', prop.getPropById);

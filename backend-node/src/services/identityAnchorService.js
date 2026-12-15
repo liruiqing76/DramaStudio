@@ -1,7 +1,12 @@
 // 角色特征锚点服务：AI 提取 + prompt 注入
 const aiClient = require('./aiClient');
+const { safeParseAIJSON } = require('../utils/safeJson');
 
-function setupIdentityAnchorService(db, log) {
+function setupIdentityAnchorService(db, log, deps = {}) {
+  const generateText =
+    typeof deps.generateText === 'function'
+      ? deps.generateText
+      : aiClient.generateText.bind(aiClient);
   const service = {
     /**
      * 从角色描述提取结构化锚点
@@ -26,20 +31,19 @@ function setupIdentityAnchorService(db, log) {
 
       try {
         // 复用已修好的降级逻辑 - 使用非流式调用
-        const response = await aiClient.generateText(db, log, 'text', prompt, undefined, {
-          stream: false
+        const response = await generateText(db, log, 'text', prompt, undefined, {
+          scene_key: 'outfit_anchor_extraction',
+          stream: false,
+          max_tokens: 1000,
+          temperature: 0.1,
         });
-        
-        if (!response?.body) return null;
-        
+
+        const raw = typeof response === 'string' ? response : response?.body;
+        if (!raw) return null;
+
         // 尝试解析 JSON
-        let anchors;
-        try {
-          anchors = JSON.parse(response.body);
-        } catch (e) {
-          console.warn('AI 返回的不是有效 JSON:', response.body);
-          return null;
-        }
+        const anchors = safeParseAIJSON(raw, log);
+        if (!anchors || typeof anchors !== 'object') return null;
 
         // 验证必需字段
         const required = ['hair_style', 'face_shape', 'body_type', 'skin_tone'];

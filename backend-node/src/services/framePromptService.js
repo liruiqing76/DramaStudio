@@ -6,6 +6,7 @@ const taskService = require('./taskService');
 const { safeParseAIJSON } = require('../utils/safeJson');
 const storyboardService = require('./storyboardService');
 const angleService = require('./angleService');
+const { resolveCharacterAppearanceText } = require('../utils/characterPrompt');
 const {
   parseNamesFromAnchorLines,
   sanitizeFramePrompt,
@@ -253,22 +254,45 @@ function loadStoryboardCharacterNames(db, storyboardId) {
 
   const placeholders = ids.map(() => '?').join(',');
 
+  let hasOutfitColumns = true;
   let rows = db.prepare(
-    `SELECT id, name, appearance, identity_anchors FROM characters WHERE id IN (${placeholders}) AND deleted_at IS NULL`
+    `SELECT c.id, c.name, c.appearance, c.identity_anchors,
+            o.id AS outfit_id, o.description AS outfit_description,
+            o.hair_style AS outfit_hair_style, o.face_shape AS outfit_face_shape,
+            o.body_type AS outfit_body_type, o.skin_tone AS outfit_skin_tone,
+            o.signature_accessory AS outfit_accessory
+     FROM characters c
+     LEFT JOIN character_outfits o
+       ON o.id = c.default_outfit_id AND o.deleted_at IS NULL
+     WHERE c.id IN (${placeholders}) AND c.deleted_at IS NULL`
   ).all(...ids);
 
   if (!rows || rows.length === 0) {
+    hasOutfitColumns = false;
     rows = db.prepare(
       `SELECT id, name, appearance, identity_anchors FROM character_libraries WHERE id IN (${placeholders}) AND deleted_at IS NULL`
     ).all(...ids);
   }
 
   return rows.map((r) => {
+    const appearance = hasOutfitColumns
+      ? resolveCharacterAppearanceText(
+          { appearance: r.appearance, identity_anchors: r.identity_anchors },
+          r.outfit_id ? {
+            description: r.outfit_description,
+            hair_style: r.outfit_hair_style,
+            face_shape: r.outfit_face_shape,
+            body_type: r.outfit_body_type,
+            skin_tone: r.outfit_skin_tone,
+            signature_accessory: r.outfit_accessory,
+          } : null
+        )
+      : r.appearance;
     let anchors = null;
     if (r.identity_anchors) {
       try { anchors = JSON.parse(r.identity_anchors); } catch (_) {}
     }
-    return buildCharacterAnchorText(r.name, anchors, r.appearance);
+    return buildCharacterAnchorText(r.name, anchors, appearance);
   });
 }
 

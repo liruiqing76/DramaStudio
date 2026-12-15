@@ -51,6 +51,20 @@ function detectChaptersByRules(text) {
  * 用 AI 将章节内容摘要为剧本形式
  */
 async function summarizeChapterToScript(db, log, chapterTitle, chapterContent, dramaTitle) {
+  try {
+    const { adaptNovelToScripts } = require('./novelWritingService');
+    const result = await adaptNovelToScripts(db, log, {
+      title: dramaTitle || '未知',
+      chapters: [{ title: chapterTitle, content: chapterContent }],
+    });
+    return result.episodes?.[0]?.script_content || chapterContent.slice(0, 500);
+  } catch (err) {
+    log.warn('[小说导入] AI 改编章节失败，使用原文截取', { error: err.message });
+    return chapterContent.slice(0, 500);
+  }
+}
+
+async function summarizeChapterToScriptLegacy(db, log, chapterTitle, chapterContent, dramaTitle) {
   const maxLen = 2000;
   const truncated = chapterContent.length > maxLen ? chapterContent.slice(0, maxLen) + '...' : chapterContent;
   const userPrompt = `小说名称：${dramaTitle || '未知'}
