@@ -37,13 +37,21 @@ function completedTask(db, type) {
   return id;
 }
 
-function stubDeps(db, { failVideo = false, imageUrl = null } = {}) {
+function stubDeps(db, {
+  failVideo = false,
+  imageUrl = null,
+  onStoryboardOptions = null,
+  onStoryOptions = null,
+  onImageOptions = null,
+  onVideoOptions = null,
+} = {}) {
   const insert = (sql, ...args) => db.prepare(sql).run(...args);
   return {
     drama: {
       createDrama: dramaService.createDrama,
       saveEpisodes: dramaService.saveEpisodes,
       generateStoryboard: (db2, log, episodeId, opts) => {
+        if (onStoryboardOptions) onStoryboardOptions(opts);
         for (let i = 1; i <= opts.storyboard_count; i += 1) {
           insert(
             `INSERT INTO storyboards (episode_id, storyboard_number, image_prompt, video_prompt, description, duration, status, created_at, updated_at)
@@ -63,11 +71,14 @@ function stubDeps(db, { failVideo = false, imageUrl = null } = {}) {
       },
     },
     story: {
-      generateStory: async () => ({
-        episodes: [
-          { episode: 1, title: '第1集', content: '主角推门而入，环顾四周，深吸一口气，决定在这张桌上找到答案。'.repeat(3) },
-        ],
-      }),
+      generateStory: async (_db, _log, body) => {
+        if (onStoryOptions) onStoryOptions(body);
+        return {
+          episodes: [
+            { episode: 1, title: '第1集', content: '主角推门而入，环顾四周，深吸一口气，决定在这张桌上找到答案。'.repeat(3) },
+          ],
+        };
+      },
     },
     characters: {
       generateCharacters: (db2, cfg, log, { drama_id }) => {
@@ -119,6 +130,7 @@ function stubDeps(db, { failVideo = false, imageUrl = null } = {}) {
     images: {
       // 模拟真实 imageService.create：写 image_generations 记录，并在完成后回写 storyboards.image_url
       create: (db2, log, body) => {
+        if (onImageOptions) onImageOptions(body);
         const url = imageUrl || `/storage/sb${body.storyboard_id}.jpg`;
         const row = insert(
           `INSERT INTO image_generations (storyboard_id, drama_id, prompt, status, image_url, created_at, updated_at, completed_at)
@@ -131,6 +143,7 @@ function stubDeps(db, { failVideo = false, imageUrl = null } = {}) {
     },
     videos: {
       createGeneration: (db2, log, body) => {
+        if (onVideoOptions) onVideoOptions(body);
         insert(
           `INSERT INTO video_generations (drama_id, storyboard_id, provider, model, prompt, status, video_url, duration, aspect_ratio, created_at, updated_at, completed_at, error_msg)
            VALUES (?, ?, 'stub', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -157,6 +170,10 @@ function makeCfg() {
 async function runHappyPath() {
   const db = makeDb();
   const cfg = makeCfg();
+  let storyboardOptions = null;
+  let storyOptions = null;
+  const imageOptions = [];
+  const videoOptions = [];
   const opts = {
     prompt: '深夜，女孩推开老宅的门，找到父亲留下的最后一封信。',
     episode_count: 1,
@@ -164,12 +181,26 @@ async function runHappyPath() {
     shot_duration: 5,
     aspect_ratio: '16:9',
     resolution: '720p',
+    image_model: 'test-strong-image',
+    video_model: 'test-strong-video',
+    text_model: 'test-strong-text',
     style: 'realistic',
     local_fallback_video: false,
     merge_timeout_ms: 20000,
     poll_interval_ms: 20,
   };
-  const started = oneClickPipelineService.startPipeline(db, logStub, cfg, opts, stubDeps(db));
+  const started = oneClickPipelineService.startPipeline(
+    db,
+    logStub,
+    cfg,
+    opts,
+    stubDeps(db, {
+      onStoryboardOptions: (value) => { storyboardOptions = value; },
+      onStoryOptions: (value) => { storyOptions = value; },
+      onImageOptions: (value) => { imageOptions.push(value); },
+      onVideoOptions: (value) => { videoOptions.push(value); },
+    })
+  );
   const pipelineId = started.pipeline_id;
   assert.ok(pipelineId > 0, 'pipeline_id 应为正整数');
   assert.strictEqual(started.steps.length, 13, '应有 13 个步骤');
@@ -184,6 +215,16 @@ async function runHappyPath() {
   });
 
   assert.strictEqual(status.status, 'completed', `流水线应完成：${status.error_msg || ''}`);
+  assert.strictEqual(storyOptions.plan_first, true, '一键成片应先制定故事计划，再生成正文');
+  assert.strictEqual(storyOptions.model, 'test-strong-text');
+  assert.ok(imageOptions.length >= 2, '每个分镜首帧应提交生图');
+  assert.match(imageOptions[0].negative_prompt, /collage|split panels|plastic skin/i);
+  assert.strictEqual(imageOptions[0].model, 'test-strong-image');
+  assert.ok(videoOptions.length >= 2);
+  assert.strictEqual(videoOptions[0].model, 'test-strong-video');
+  assert.strictEqual(storyboardOptions.video_clip_duration, 5, '单镜目标时长应保持为界面的 5 秒');
+  assert.strictEqual(storyboardOptions.video_duration, 10, '全片规划时长应为 2 镜 × 5 秒 = 10 秒');
+  assert.strictEqual(storyboardOptions.model, 'test-strong-text');
   assert.strictEqual(status.progress, 100);
   assert.ok(status.drama_id, '应创建剧集');
   assert.ok(status.episode_id, '应创建分集');

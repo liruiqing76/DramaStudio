@@ -17,7 +17,7 @@ async function enrichIdentityAnchors(db, log, characterId, appearance) {
     const userPrompt = `Character appearance description:\n${appearance}`;
     const raw = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       scene_key: 'identity_anchors',
-      max_tokens: 800,
+      max_tokens: 1600,
       temperature: 0.1,
     });
     const anchors = safeParseAIJSON(raw, log);

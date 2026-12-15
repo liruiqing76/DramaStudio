@@ -17,6 +17,11 @@ const angleService = require('./angleService');
  */
 const DEFAULT_STORYBOARD_MAX_TOKENS = 16384;
 
+function computeStoryboardMaxTokens(shotCount) {
+  const count = Math.max(1, Number(shotCount) || 1);
+  return Math.min(16384, Math.max(6144, 3000 + Math.ceil(count) * 700));
+}
+
 /** 统一镜号（AI 可能返回字符串 "1"，须与 Set 去重键一致） */
 function normalizeStoryboardShotNumber(rawOrSb) {
   const raw =
@@ -61,17 +66,26 @@ function isMaxTokensParamError(errMsg) {
 }
 
 async function generateTextForStoryboard(db, log, userPrompt, systemPrompt, options = {}) {
-  const { model, streamCallback, temperature = 0.7 } = options;
+  const {
+    model,
+    streamCallback,
+    temperature = 0.7,
+    onFinish = null,
+    max_tokens = DEFAULT_STORYBOARD_MAX_TOKENS,
+    allow_truncated = false,
+  } = options;
 
   // 第一次尝试：带 max_tokens:16384
-  log.info('Storyboard generateText attempt 1', { model: model || '(default)', max_tokens: DEFAULT_STORYBOARD_MAX_TOKENS });
+  log.info('Storyboard generateText attempt 1', { model: model || '(default)', max_tokens });
   try {
     const text = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
       scene_key: 'storyboard_extraction',
       model: model || undefined,
       temperature,
-      max_tokens: DEFAULT_STORYBOARD_MAX_TOKENS,
+      max_tokens,
       streamCallback,
+      onFinish,
+      allow_truncated,
     });
     return text;
   } catch (e) {
@@ -87,6 +101,8 @@ async function generateTextForStoryboard(db, log, userPrompt, systemPrompt, opti
         model: model || undefined,
         temperature,
         streamCallback,
+        onFinish,
+        allow_truncated,
       });
       log.info('Storyboard generateText attempt 2 succeeded');
       return text;
@@ -297,7 +313,147 @@ function extractInitialPose(action) {
   return result.replace(/[，。,.]\s*$/, '').trim();
 }
 
-function generateImagePrompt(sb, style) {
+function sanitizeSingleShotAction(action) {
+  let text = String(action || '').trim();
+  if (!text) return '';
+  text = text.replace(/^\s*镜头\s*\d+\s*[：:]\s*/i, '');
+
+  const cutMarkers = [
+    /\s*(?:切镜(?:到|至)?|切至|切换到|cut\s+to).*$/i,
+    /\s*镜头\s*(?:[2-9]\d*)\s*[：:].*$/i,
+  ];
+  for (const marker of cutMarkers) {
+    const match = text.match(marker);
+    if (match && match.index > 0) {
+      text = text.slice(0, match.index);
+      break;
+    }
+  }
+  return text.replace(/[，、；:\s]+$/g, '').trim();
+}
+
+function validateStoryboardGenerationResult(rows, { targetCount = 0, truncated = false } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (truncated) {
+    return {
+      ok: false,
+      reason: `分镜输出续写后仍然被截断（当前 ${list.length} 个），禁止进入图片/视频阶段`,
+    };
+  }
+  const target = Number(targetCount) || 0;
+  if (target > 0) {
+    const min = Math.max(1, Math.floor(target * 0.9));
+    const max = Math.ceil(target * 1.1);
+    if (list.length < min || list.length > max) {
+      return {
+        ok: false,
+        reason: `分镜数量严重偏离目标：期望约 ${target} 个（允许 ${min}-${max}），实际 ${list.length} 个`,
+      };
+    }
+  }
+  return { ok: true, count: list.length };
+}
+
+function normalizeStoryboardCharacters(rawCharacters, actionText, knownCharacters) {
+  const known = Array.isArray(knownCharacters) ? knownCharacters.filter((c) => c && c.name) : [];
+  const byId = new Map(known.map((c) => [Number(c.id), c]));
+  const byName = new Map(known.map((c) => [String(c.name).trim(), c]));
+  const selectedIds = new Set();
+
+  let raw = rawCharacters;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch (_) {
+      raw = [raw];
+    }
+  }
+  if (!Array.isArray(raw)) raw = raw == null ? [] : [raw];
+
+  for (const item of raw) {
+    let match = null;
+    if (typeof item === 'number' || /^\d+$/.test(String(item || '').trim())) {
+      match = byId.get(Number(item));
+    } else if (typeof item === 'string') {
+      match = byName.get(item.trim());
+    } else if (item && typeof item === 'object') {
+      match = byId.get(Number(item.id)) || byName.get(String(item.name || '').trim());
+    }
+    if (match) selectedIds.add(Number(match.id));
+  }
+
+  const text = String(actionText || '');
+  for (const character of known) {
+    const id = Number(character.id);
+    if (selectedIds.has(id)) continue;
+    const escapedName = String(character.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = new RegExp(escapedName).exec(text);
+    if (!match) continue;
+
+    const before = text.slice(Math.max(0, match.index - 10), match.index);
+    const after = text.slice(match.index + String(character.name).length);
+    const onlyRepresented = /^(?:的)?(?:录音|声音|照片|名字|消息|电话|日记|遗物|脚步|影子)/.test(after);
+    const narratedOnly = /(?:提到|谈起|想起|梦见|听见|说起)[^，。；]{0,4}$/.test(before);
+    if (!onlyRepresented && !narratedOnly) selectedIds.add(id);
+  }
+
+  return known
+    .filter((c) => selectedIds.has(Number(c.id)))
+    .map((c) => ({ id: Number(c.id), name: c.name }));
+}
+
+function cleanVisualStyle(style) {
+  return String(style || '')
+    .split(/[，,]/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .filter((part) => !/(?:ultra[- ]?detailed|8k|4k|uhd|raw\s+photo|sharp\s+focus|hyperrealism)/i.test(part))
+    .join('，');
+}
+
+const MAX_IMAGE_PROMPT_CHARS = 800;
+
+function compactCharacterAnchor(character, maxChars = 72) {
+  const raw = String(character?.appearance || character?.polished_prompt || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  const clauses = raw.split(/[，,。；;]/).map((s) => s.trim()).filter(Boolean);
+  const markerPattern = /疤|痣|眼镜|酒窝|胎记|牙缝|短发|长发|卷发|直发|盘发|风衣|西装|套装|裙|外套|衬衫|配饰/;
+  const markerHits = raw.match(new RegExp(`[^，,。；;]{0,16}(?:${markerPattern.source})`, 'g')) || [];
+  const preferred = [
+    ...markerHits.slice(-4),
+    ...clauses.filter((clause, index) => index === 0 || markerPattern.test(clause)),
+  ];
+  const seen = new Set();
+  let result = '';
+  for (const clause of preferred) {
+    if (seen.has(clause)) continue;
+    seen.add(clause);
+    const next = result ? `${result}，${clause}` : clause;
+    if (next.length > maxChars) break;
+    result = next;
+  }
+  return result || raw.slice(0, maxChars);
+}
+
+function appendPromptWithinBudget(parts, maxChars = MAX_IMAGE_PROMPT_CHARS) {
+  let result = '';
+  for (const rawPart of parts) {
+    const part = String(rawPart || '').replace(/\s+/g, ' ').trim();
+    if (!part) continue;
+    const separator = result ? '，' : '';
+    const remaining = maxChars - result.length - separator.length;
+    if (remaining <= 0) break;
+    if (part.length <= remaining) {
+      result += separator + part;
+    } else if (remaining >= 12) {
+      result += separator + part.slice(0, remaining - 1).replace(/[，,；;:\s]+$/g, '') + '…';
+      break;
+    }
+  }
+  return result;
+}
+
+function generateLegacyImagePrompt(sb, style) {
   const parts = [];
   // 场景位置与时间
   if (sb.location) {
@@ -324,6 +480,58 @@ function generateImagePrompt(sb, style) {
   if (styleText) parts.push(styleText);
   parts.push('首帧静止画面');
   return parts.join('，');
+}
+
+function generateImagePrompt(sb, style, visualContext = {}) {
+  const parts = [];
+  const knownCharacters = Array.isArray(visualContext.characters) ? visualContext.characters : [];
+  const normalizedCharacters = normalizeStoryboardCharacters(
+    sb.characters,
+    sb.action,
+    knownCharacters
+  );
+  const characterById = new Map(knownCharacters.map((c) => [Number(c.id), c]));
+  const characterAnchors = normalizedCharacters
+    .map((item) => characterById.get(Number(item.id)))
+    .filter(Boolean)
+    .map((c) => {
+      const anchor = compactCharacterAnchor(c, 72);
+      return anchor ? `${c.name}（${anchor}）` : c.name;
+    });
+  if (characterAnchors.length) {
+    parts.push(`【画面角色，必须严格保持身份与服装】${characterAnchors.join('｜')}`);
+  }
+
+  const scenes = visualContext.scenes || {};
+  const sceneAnchor =
+    sb.scene_id != null
+      ? (scenes[sb.scene_id] || scenes[String(sb.scene_id)] || null)
+      : null;
+  if (sceneAnchor && String(sceneAnchor.prompt || '').trim()) {
+    parts.push(`【场景固定锚点，不得改变空间结构】${String(sceneAnchor.prompt).trim().slice(0, 150)}`);
+  }
+  if (sb.location) {
+    const locationDesc = (sb.time ? `${sb.location}，${sb.time}` : sb.location).slice(0, 80);
+    parts.push(locationDesc);
+  }
+  if (sb.angle_h && sb.angle_v && sb.angle_s) {
+    parts.push(angleService.toChineseLabel(sb.angle_h, sb.angle_v, sb.angle_s));
+  } else if (sb.angle || sb.shot_type) {
+    const { h, v, s } = angleService.parseFromLegacyText(sb.angle || '', sb.shot_type || '');
+    parts.push(angleService.toChineseLabel(h, v, s));
+  }
+
+  const singleShotAction = sanitizeSingleShotAction(sb.action);
+  const initialPose = extractInitialPose(singleShotAction);
+  if (initialPose) parts.push(initialPose.slice(0, 160));
+  if (sb.emotion) parts.push(sb.emotion);
+  if (sb.lighting_style) parts.push(`光线设计：${sb.lighting_style}`);
+  if (sb.depth_of_field) parts.push(`景深：${sb.depth_of_field}`);
+
+  const styleText = cleanVisualStyle(style).slice(0, 120);
+  if (styleText) parts.push(styleText);
+  parts.push('单幅电影画面，不拼图，不分镜格，画面内无字幕、无水印');
+  return appendPromptWithinBudget(parts, MAX_IMAGE_PROMPT_CHARS);
 }
 
 function generateVideoPrompt(sb, style, videoRatio) {
@@ -385,7 +593,7 @@ function deriveStoryboardFieldsFromAi(sb, style, videoRatio, opts = {}) {
   const shotType = sb.shot_type ?? '';
   const movement = sb.movement ?? sb.camera_movement ?? '';
   const angle = angleValFn(sb);
-  const action = sb.action ?? '';
+  const action = sanitizeSingleShotAction(sb.action ?? '');
   const dialogue = sb.dialogue ?? '';
   const narration = sb.narration ?? '';
   const result = sb.result ?? '';
@@ -414,12 +622,24 @@ function deriveStoryboardFieldsFromAi(sb, style, videoRatio, opts = {}) {
   const { h: angleH, v: angleV, s: angleS } = (angle || shotType)
     ? angleService.parseFromLegacyText(angle || '', shotType || '')
     : { h: null, v: null, s: null };
+  const visualContext = opts.visualContext || {};
+  const knownCharacters = Array.isArray(visualContext.characters) ? visualContext.characters : [];
+  const normalizedCharacters = knownCharacters.length
+    ? normalizeStoryboardCharacters(sb.characters, action, knownCharacters)
+    : (Array.isArray(sb.characters) ? sb.characters : (sb.characters ? [].concat(sb.characters) : []));
   const description = `【镜头类型】${shotType}\n【运镜】${movement}\n【动作】${action}\n【对话】${dialogue}\n【解说】${narration}\n【结果】${result}\n【情绪】${emotion}`;
-  const sbWithAngles = { ...sb, angle_h: angleH, angle_v: angleV, angle_s: angleS };
-  const imagePrompt = generateImagePrompt(sbWithAngles, style);
+  const sbWithAngles = {
+    ...sb,
+    action,
+    characters: normalizedCharacters,
+    angle_h: angleH,
+    angle_v: angleV,
+    angle_s: angleS,
+  };
+  const imagePrompt = generateImagePrompt(sbWithAngles, style, visualContext);
   const videoPrompt = generateVideoPrompt(sbWithAngles, style, videoRatio);
   const sceneId = sb.scene_id != null ? Number(sb.scene_id) : null;
-  const charactersJson = Array.isArray(sb.characters) ? JSON.stringify(sb.characters) : (sb.characters ? JSON.stringify([].concat(sb.characters)) : '[]');
+  const charactersJson = JSON.stringify(normalizedCharacters);
   const propIds = Array.isArray(sb.props) ? sb.props.map(Number).filter(Number.isFinite) : [];
   let universalSegmentText = '';
   if (sb.universal_segment_text != null && String(sb.universal_segment_text).trim()) {
@@ -840,16 +1060,50 @@ ${lastCtx}
 ${originalUserPrompt}`;
 }
 
-async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, model, style, userPrompt, systemPrompt, includeNarration, universalOmni, targetClipDurationSec = null) {
+async function processStoryboardGeneration(
+  db,
+  log,
+  cfg,
+  taskId,
+  episodeId,
+  model,
+  style,
+  userPrompt,
+  systemPrompt,
+  includeNarration,
+  universalOmni,
+  targetClipDurationSec = null,
+  targetStoryboardCount = null
+) {
   // 增量保存状态放在 try 外，catch 里可用于部分恢复
   const episodeIdNum = Number(episodeId);
   const streamSavedNums = new Set();
   const streamStyle = (style && String(style).trim()) || cfg?.style?.default_style || '';
   const streamVideoRatio = cfg?.style?.default_video_ratio || '16:9';
+  let visualContext = { characters: [], scenes: {} };
+  try {
+    const characterRows = db.prepare(
+      'SELECT id, name, appearance, polished_prompt FROM characters WHERE drama_id = (SELECT drama_id FROM episodes WHERE id = ?) AND deleted_at IS NULL'
+    ).all(episodeIdNum);
+    const sceneRows = db.prepare(
+      'SELECT id, prompt, polished_prompt FROM scenes WHERE episode_id = ? AND deleted_at IS NULL'
+    ).all(episodeIdNum);
+    const scenes = {};
+    for (const scene of sceneRows) {
+      scenes[scene.id] = {
+        prompt: scene.polished_prompt || scene.prompt || '',
+      };
+    }
+    visualContext = { characters: characterRows, scenes };
+  } catch (e) {
+    log.warn('Load storyboard visual context failed', { episode_id: episodeIdNum, error: e.message });
+  }
   const deriveOpts = {
     universalOmni: !!universalOmni,
     targetClipDuration: targetClipDurationSec != null && Number(targetClipDurationSec) > 0 ? Number(targetClipDurationSec) : null,
+    visualContext,
   };
+  const storyboardMaxTokens = computeStoryboardMaxTokens(targetStoryboardCount || 4);
   let streamThrottle = 0;
 
   try {
@@ -868,8 +1122,12 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
 
     // 不使用 json_mode：response_format:json_object 要求返回 JSON 对象而非数组，会导致模型包装成
     // {"storyboards":[...]} 或产生乱码 key，改由 extractFirstArray 统一处理任意包装格式。
+    let initialFinishMeta = null;
     const text = await generateTextForStoryboard(db, log, userPrompt, systemPrompt, {
       model: model || undefined,
+      max_tokens: storyboardMaxTokens,
+      allow_truncated: true,
+      onFinish: (meta) => { initialFinishMeta = meta; },
       // 每积累约 400 字符触发一次增量解析，尝试提前保存已完成的分镜
       streamCallback: (accumulated) => {
         if (accumulated.length - streamThrottle < 400) return;
@@ -954,6 +1212,14 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
       return;
     }
 
+    if (initialFinishMeta && initialFinishMeta.finish_reason === 'length') {
+      parseMeta.truncated = true;
+      log.warn('Storyboard finish_reason=length; enabling continuation even if JSON repair looked complete', {
+        task_id: taskId,
+        episode_id: episodeId,
+        count: storyboards.length,
+      });
+    }
     if (parseMeta.truncated) {
       log.warn('Storyboard JSON was truncated by AI (max_tokens limit), will attempt continuation', {
         task_id: taskId, episode_id: episodeId,
@@ -981,9 +1247,13 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
       await new Promise(r => setTimeout(r, 3000));
 
       let contText;
+      let contFinishMeta = null;
       try {
         contText = await generateTextForStoryboard(db, log, contPrompt, systemPrompt, {
           model: model || undefined,
+          max_tokens: storyboardMaxTokens,
+          allow_truncated: true,
+          onFinish: (meta) => { contFinishMeta = meta; },
           streamCallback: (accumulated) => {
             if (accumulated.length - streamThrottle < 400) return;
             streamThrottle = accumulated.length;
@@ -1019,13 +1289,32 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
       }
 
       storyboards = [...storyboards, ...newItems];
-      parseMeta.truncated = contMeta.truncated || false;
+      parseMeta.truncated =
+        !!contMeta.truncated ||
+        !!(contFinishMeta && contFinishMeta.finish_reason === 'length');
       log.info('Storyboard continuation done', {
         task_id: taskId, attempt: contAttempt,
         new_items: newItems.length, total_count: storyboards.length, still_truncated: parseMeta.truncated,
       });
     }
     // ── 续写结束 ────────────────────────────────────────────────────────────
+
+    const resultCheck = validateStoryboardGenerationResult(storyboards, {
+      targetCount: targetStoryboardCount,
+      truncated: !!parseMeta.truncated,
+    });
+    if (!resultCheck.ok) {
+      log.error('Storyboard generation rejected by acceptance check', {
+        task_id: taskId,
+        episode_id: episodeId,
+        count: storyboards.length,
+        target_count: targetStoryboardCount,
+        truncated: !!parseMeta.truncated,
+        reason: resultCheck.reason,
+      });
+      taskService.updateTaskError(db, taskId, resultCheck.reason);
+      return;
+    }
 
     const totalDuration = storyboards.reduce((sum, sb) => sum + (Number(sb.duration) || 0), 0);
     if (parseMeta.truncated) {
@@ -1096,7 +1385,19 @@ async function processStoryboardGeneration(db, log, cfg, taskId, episodeId, mode
   }
 }
 
-function generateStoryboard(db, log, episodeId, model, style, storyboardCount, videoDuration, aspectRatio, includeNarration, universalOmni) {
+function generateStoryboard(
+  db,
+  log,
+  episodeId,
+  model,
+  style,
+  storyboardCount,
+  videoDuration,
+  aspectRatio,
+  includeNarration,
+  universalOmni,
+  videoClipDurationOverride
+) {
   const cfg = loadConfig();
   const episode = db.prepare(
     'SELECT id, script_content, description, drama_id FROM episodes WHERE id = ? AND deleted_at IS NULL'
@@ -1120,6 +1421,9 @@ function generateStoryboard(db, log, episodeId, model, style, storyboardCount, v
       if (meta && meta.video_clip_duration) videoClipDuration = Number(meta.video_clip_duration) || null;
     }
   } catch (_) {}
+  if (Number(videoClipDurationOverride) > 0) {
+    videoClipDuration = Number(videoClipDurationOverride);
+  }
   const imageRatio = aspectRatio || dramaAspectRatio || cfg?.style?.default_video_ratio || '16:9';
 
   // 计算单镜建议时长（秒）：
@@ -1149,19 +1453,28 @@ function generateStoryboard(db, log, episodeId, model, style, storyboardCount, v
   }
 
   const characters = db.prepare(
-    'SELECT id, name FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC'
+    'SELECT id, name, appearance, polished_prompt FROM characters WHERE drama_id = ? AND deleted_at IS NULL ORDER BY name ASC'
   ).all(episode.drama_id);
   let characterList = '无角色';
   if (characters.length > 0) {
-    characterList = '[' + characters.map((c) => `{"id": ${c.id}, "name": "${(c.name || '').replace(/"/g, '\\"')}"}`).join(', ') + ']';
+    characterList = JSON.stringify(characters.map((c) => ({
+      id: c.id,
+      name: c.name || '',
+      appearance: String(c.appearance || c.polished_prompt || '').slice(0, 260),
+    })));
   }
 
   const scenes = db.prepare(
-    'SELECT id, location, time FROM scenes WHERE drama_id = ? AND deleted_at IS NULL ORDER BY location ASC, time ASC'
+    'SELECT id, location, time, prompt, polished_prompt FROM scenes WHERE drama_id = ? AND deleted_at IS NULL ORDER BY location ASC, time ASC'
   ).all(episode.drama_id);
   let sceneList = '无场景';
   if (scenes.length > 0) {
-    sceneList = '[' + scenes.map((s) => `{"id": ${s.id}, "location": "${(s.location || '').replace(/"/g, '\\"')}", "time": "${(s.time || '').replace(/"/g, '\\"')}"}`).join(', ') + ']';
+    sceneList = JSON.stringify(scenes.map((s) => ({
+      id: s.id,
+      location: s.location || '',
+      time: s.time || '',
+      fixed_anchor: String(s.polished_prompt || s.prompt || '').slice(0, 360),
+    })));
   }
 
   const props = db.prepare(
@@ -1310,7 +1623,8 @@ The user enabled narrator voice-over for the whole episode. Every shot object MU
       systemPrompt,
       wantNarration,
       wantUniversalOmni,
-      clipSec
+      clipSec,
+      Number(storyboardCount) > 0 ? Number(storyboardCount) : null
     );
   });
 
@@ -1597,6 +1911,11 @@ function splitStoryboardByAudio(db, log, storyboardId) {
 }
 
 module.exports = {
+  sanitizeSingleShotAction,
+  normalizeStoryboardCharacters,
+  generateImagePrompt,
+  validateStoryboardGenerationResult,
+  computeStoryboardMaxTokens,
   normalizeStoryboardShotNumber,
   dedupeStoryboardRowsByNumber,
   getStoryboardsForEpisode,

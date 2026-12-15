@@ -6,6 +6,7 @@ const episodeStoryboardService = require('../services/episodeStoryboardService')
 const framePromptService = require('../services/framePromptService');
 const aiClient = require('../services/aiClient');
 const promptI18n = require('../services/promptI18n');
+const { finalizePolishedImagePrompt } = require('../utils/visualPrompt');
 const angleService = require('../services/angleService');
 const { buildUniversalSegmentUserPromptBundle } = require('../services/universalSegmentPromptBundle');
 const { normalizeUniversalSegmentShotDurations } = require('../services/universalSegmentDurationNormalize');
@@ -510,10 +511,20 @@ function routes(db, log) {
           `REMINDER: Output a STATIC SINGLE-FRAME image prompt only. No camera motion, no transitions, no split panels.`,
         ].filter(Boolean);
 
-        const polishedPrompt = await aiClient.generateText(
+        let polishFinishMeta = null;
+        const polishedRaw = await aiClient.generateText(
           db, log, 'text', userPromptLines.join('\n'), promptI18n.getImagePolishPrompt(),
-          { scene_key: 'image_polish', max_tokens: 300, temperature: 0.3 }
+          {
+            scene_key: 'image_polish',
+            max_tokens: 1200,
+            temperature: 0.3,
+            onFinish: (meta) => { polishFinishMeta = meta; },
+          }
         );
+        const polishedPrompt = finalizePolishedImagePrompt(polishedRaw, polishFinishMeta, {
+          minChars: 20,
+          maxChars: 800,
+        });
 
         if (!polishedPrompt || polishedPrompt.trim().length < 10) {
           return response.badRequest(res, 'AI 返回内容过短，请检查文本模型配置');
@@ -530,7 +541,7 @@ function routes(db, log) {
         const snapshotPrompt = promptI18n.getContinuitySnapshotPrompt();
         const snapshotUserPrompt = [`PROMPT: ${polished}`, `ASSETS: ${assetNames || 'none'}`].join('\n');
         aiClient.generateText(db, log, 'text', snapshotUserPrompt, snapshotPrompt, {
-          scene_key: 'image_polish', max_tokens: 200, temperature: 0.1,
+          scene_key: 'image_polish', max_tokens: 600, temperature: 0.1,
         }).then((snapshotJson) => {
           if (!snapshotJson?.trim()) return;
           const cleaned = snapshotJson.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');

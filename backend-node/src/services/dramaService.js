@@ -255,10 +255,20 @@ function updateDrama(db, log, dramaId, req) {
 
 function generateStoryboard(db, log, episodeId, options) {
   const episodeStoryboardService = require('./episodeStoryboardService');
-  const { model, style, storyboard_count, video_duration, aspect_ratio, include_narration, universal_omni_storyboard } = options || {};
+  const {
+    model,
+    style,
+    storyboard_count,
+    video_duration,
+    video_clip_duration,
+    aspect_ratio,
+    include_narration,
+    universal_omni_storyboard,
+  } = options || {};
   // 转换可能为字符串的数字
   const count = storyboard_count ? Number(storyboard_count) : undefined;
   const duration = video_duration ? Number(video_duration) : undefined;
+  const clipDuration = video_clip_duration ? Number(video_clip_duration) : undefined;
   return episodeStoryboardService.generateStoryboard(
     db,
     log,
@@ -269,7 +279,8 @@ function generateStoryboard(db, log, episodeId, options) {
     duration,
     aspect_ratio,
     include_narration,
-    universal_omni_storyboard
+    universal_omni_storyboard,
+    clipDuration
   );
 }
 

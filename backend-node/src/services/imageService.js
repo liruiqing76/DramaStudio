@@ -61,6 +61,7 @@ const uploadService = require('./uploadService');
 const storageLayout = require('./storageLayout');
 const aiClient = require('./aiClient');
 const promptI18n = require('./promptI18n');
+const { finalizePolishedImagePrompt } = require('../utils/visualPrompt');
 
 const LAST_FRAME_TYPES = new Set(['last', 'storyboard_last', 'tail', 'last_frame']);
 
@@ -1306,13 +1307,19 @@ async function processImageGeneration(db, log, imageGenId) {
           ].filter(Boolean);
           const userPrompt = userPromptLines.join('\n');
           const systemPrompt = promptI18n.getImagePolishPrompt(cfg);
-          const polishedPrompt = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
+          let polishFinishMeta = null;
+          const polishedRaw = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
             scene_key: 'image_polish',
-            max_tokens: 300,
+            max_tokens: 1200,
             temperature: 0.3,
+            onFinish: (meta) => { polishFinishMeta = meta; },
           });
-          if (polishedPrompt && polishedPrompt.trim().length > 10) {
-            finalPrompt = polishedPrompt.trim();
+          const polishedPrompt = finalizePolishedImagePrompt(polishedRaw, polishFinishMeta, {
+            minChars: 20,
+            maxChars: 800,
+          });
+          if (polishedPrompt) {
+            finalPrompt = polishedPrompt;
             const nowIso = new Date().toISOString();
             db.prepare('UPDATE image_generations SET prompt = ?, updated_at = ? WHERE id = ?').run(
               finalPrompt, nowIso, imageGenId
@@ -1341,7 +1348,7 @@ async function processImageGeneration(db, log, imageGenId) {
               const snapshotUserPrompt = [`PROMPT: ${finalPrompt}`, `ASSETS: ${assetNames || 'none'}`].join('\n');
               aiClient.generateText(db, log, 'text', snapshotUserPrompt, snapshotPrompt, {
                 scene_key: 'image_polish',
-                max_tokens: 200,
+                max_tokens: 600,
                 temperature: 0.1,
               }).then((snapshotJson) => {
                 if (!snapshotJson?.trim()) return;

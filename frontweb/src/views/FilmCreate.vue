@@ -2980,7 +2980,7 @@ const oneClickRunning = ref(false)
 const oneClickPipelineId = ref(null)
 const oneClickPremise = ref('')
 const oneClickEpisodeCount = ref(1)
-const oneClickStoryboardCount = ref(4)
+const oneClickStoryboardCount = ref(8)
 const oneClickShotDuration = ref(5)
 const oneClickGenre = ref('')
 /** 留空表示跟随当前项目风格（提交时实时取 generationStyle） */

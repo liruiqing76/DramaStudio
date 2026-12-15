@@ -20,6 +20,21 @@ const path = require('path');
 const fs = require('fs');
 const validation = require('./oneClickValidation');
 
+const STORYBOARD_IMAGE_NEGATIVE_PROMPT = [
+  'collage',
+  'split panels',
+  'grid',
+  'subtitles',
+  'watermark',
+  'logo',
+  'plastic skin',
+  'over-sharpened HDR',
+  'deformed hands',
+  'extra fingers',
+  'duplicate face',
+  'inconsistent outfit',
+].join(', ');
+
 const STEP_DEFS = [
   { id: 'create_drama', title: '创建项目', optional: false },
   { id: 'story', title: '生成剧本', optional: false },
@@ -47,14 +62,15 @@ const DEFAULTS = {
   episode_id: null,
   episode_number: 1,
   episode_count: 1,
-  storyboard_count: 4,
+  storyboard_count: 8,
   shot_duration: 5,
   aspect_ratio: '16:9',
   resolution: '720p',
+  text_model: null,
   image_model: null,
   video_model: null,
   max_video_attempts: 2,
-  max_shots: 8,
+  max_shots: null,
   /** 分镜视频并发生成数；串行在 503 场景下会等满 video_timeout_ms × 分镜数 */
   video_concurrency: 3,
   /** 连续多少个分镜确认失败后熔断，其余分镜直接走本地兜底 */
@@ -290,7 +306,8 @@ async function stepStory(ctx) {
     genre: opts.genre,
     type: opts.genre,
     episode_count: opts.episode_count || 1,
-    model: undefined,
+    model: opts.text_model || undefined,
+    plan_first: true,
   });
   const episodes = (out && out.episodes) || [];
   if (!episodes.length || !String(episodes[0].content || '').trim()) {
@@ -348,6 +365,7 @@ async function stepCharacters(ctx) {
       drama_id: ctx.dramaId,
       episode_id: ctx.episodeId,
       outline: ctx.scriptContent,
+      model: opts.text_model || undefined,
     });
   } catch (e) {
     throw new Error(`角色提取任务创建失败: ${e.message}`);
@@ -366,7 +384,7 @@ async function stepScenes(ctx) {
   let taskId = null;
   try {
     taskId = deps.scenes.extractBackgroundsForEpisode(
-      db, ctx.cfg, log, ctx.episodeId, undefined, opts.style, opts.language
+      db, ctx.cfg, log, ctx.episodeId, opts.text_model || undefined, opts.style, opts.language
     );
   } catch (e) {
     throw new Error(`场景提取任务创建失败: ${e.message}`);
@@ -399,11 +417,16 @@ async function stepProps(ctx) {
 
 async function stepStoryboard(ctx) {
   const { db, log, deps, opts } = ctx;
+  const storyboardCount = Math.max(1, Number(opts.storyboard_count) || 4);
+  const shotDuration = Math.max(1, Number(opts.shot_duration) || 5);
   const out = await deps.drama.generateStoryboard(db, log, ctx.episodeId, {
-    model: undefined,
+    model: opts.text_model || undefined,
     style: opts.style,
-    storyboard_count: opts.storyboard_count,
-    video_duration: opts.shot_duration,
+    storyboard_count: storyboardCount,
+    // 全片时长与单镜目标是两个不同概念：流程编排必须显式同时传入，
+    // 否则分镜服务会把「每镜秒数」误当成「全片总秒数」再除以镜数。
+    video_duration: storyboardCount * shotDuration,
+    video_clip_duration: shotDuration,
     aspect_ratio: opts.aspect_ratio,
     include_narration: opts.include_narration !== false,
     universal_omni_storyboard: false,
@@ -483,7 +506,14 @@ async function stepCharacterImages(ctx) {
   const stats = await submitAndWaitAssetImages(ctx, targets, {
     label: '角色定妆图',
     kick: (t) => {
-      const out = deps.characterLibrary.generateCharacterFourViewImage(db, ctx.log, ctx.cfg, t.id, undefined, opts.style);
+      const out = deps.characterLibrary.generateCharacterFourViewImage(
+        db,
+        ctx.log,
+        ctx.cfg,
+        t.id,
+        opts.image_model || undefined,
+        opts.style
+      );
       if (!out || !out.ok) throw new Error((out && out.error) || 'unknown');
       return out.image_generation || { ok: true };
     },
@@ -502,7 +532,14 @@ async function stepSceneImages(ctx) {
   const stats = await submitAndWaitAssetImages(ctx, targets, {
     label: '场景四视图',
     kick: (t) => {
-      const out = deps.sceneService.generateSceneFourViewImage(db, ctx.log, ctx.cfg, t.id, undefined, opts.style);
+      const out = deps.sceneService.generateSceneFourViewImage(
+        db,
+        ctx.log,
+        ctx.cfg,
+        t.id,
+        opts.image_model || undefined,
+        opts.style
+      );
       if (!out || !out.ok) throw new Error((out && out.error) || 'unknown');
       return out.image_generation || { ok: true };
     },
@@ -521,7 +558,10 @@ async function stepPropImages(ctx) {
   const stats = await submitAndWaitAssetImages(ctx, targets, {
     label: '道具图',
     kick: (t) => {
-      const taskId = deps.propImage.generatePropImage(db, ctx.log, t.id, { model: undefined, style: opts.style });
+      const taskId = deps.propImage.generatePropImage(db, ctx.log, t.id, {
+        model: opts.image_model || undefined,
+        style: opts.style,
+      });
       return { task_id: taskId };
     },
     pollRow: (t) => db.prepare('SELECT image_url, error_msg FROM props WHERE id = ?').get(t.id),
@@ -550,11 +590,12 @@ async function stepStoryboardImages(ctx) {
         storyboard_id: t.id,
         drama_id: ctx.dramaId,
         prompt: t.prompt,
-        model: undefined,
+        model: opts.image_model || undefined,
         style: opts.style,
         aspect_ratio: opts.aspect_ratio,
         frame_type: undefined,
         reference_images: undefined,
+        negative_prompt: STORYBOARD_IMAGE_NEGATIVE_PROMPT,
       });
       if (rec && rec.id) created.push({ storyboard_id: t.id, image_gen_id: rec.id });
     } catch (e) {
@@ -651,12 +692,21 @@ function isTransientVideoError(msg) {
   return /50[0234]|429|timeout|超时|ECONN|fetch failed|network|限流|rate limit/i.test(s);
 }
 
+function selectShotsForVideo(rows, maxShots) {
+  const available = (Array.isArray(rows) ? rows : []).filter((r) => r && r.image_url);
+  const limit = Number(maxShots);
+  if (Number.isFinite(limit) && limit > 0 && available.length > limit) {
+    throw new Error(`可用首帧分镜 ${available.length} 个，超过 max_shots=${limit}；为保证故事完整，禁止静默丢弃后续分镜`);
+  }
+  return available;
+}
+
 async function stepStoryboardVideos(ctx) {
   const { db, log, deps, opts } = ctx;
   const rows = db.prepare(
     'SELECT * FROM storyboards WHERE episode_id = ? AND deleted_at IS NULL ORDER BY storyboard_number ASC, id ASC'
   ).all(ctx.episodeId);
-  const shots = rows.filter((r) => r.image_url).slice(0, opts.max_shots);
+  const shots = selectShotsForVideo(rows, opts.max_shots);
   if (!shots.length) throw new Error('没有可用首帧图的分镜，无法生成视频');
 
   const concurrency = Math.max(1, Math.min(Number(opts.video_concurrency) || 3, shots.length));
@@ -690,6 +740,7 @@ async function stepStoryboardVideos(ctx) {
             duration,
             image_url: sb.image_url,
             first_frame_url: sb.image_url,
+            model: opts.video_model || undefined,
           });
         } catch (e) {
           lastError = e.message;
@@ -1171,5 +1222,5 @@ module.exports = {
   cancelPipeline,
   defaultDeps,
   // 便于单测
-  _internal: { waitUntil, waitTask, isTransientVideoError, ensureDeps },
+  _internal: { waitUntil, waitTask, isTransientVideoError, ensureDeps, selectShotsForVideo },
 };

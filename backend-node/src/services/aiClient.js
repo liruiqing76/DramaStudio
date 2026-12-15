@@ -4,6 +4,63 @@ const { applyDeepSeekChatOptions } = require('./deepseekConfig');
 const https = require('https');
 const http = require('http');
 
+function parseNonStreamCompletion(json) {
+  const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+  const message = choice && choice.message ? choice.message : {};
+  const content = typeof message.content === 'string' && message.content.trim()
+    ? message.content
+    : null;
+  const reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
+  return {
+    content,
+    finish_reason: choice?.finish_reason || null,
+    usage: json?.usage || null,
+    reasoning_only: !content && !!reasoning,
+    reasoning_length: reasoning.length,
+  };
+}
+
+function resolveTextMaxTokens({ requestedMaxTokens, settingsMaxTokens, minMaxTokens }) {
+  let finalMaxTokens = null;
+  let cappedBySettings = false;
+  let raisedToMinimum = false;
+  let minimumBlockedBySettings = false;
+
+  if (requestedMaxTokens != null) {
+    finalMaxTokens = Number(requestedMaxTokens);
+    if (settingsMaxTokens != null && finalMaxTokens > settingsMaxTokens) {
+      finalMaxTokens = settingsMaxTokens;
+      cappedBySettings = true;
+    }
+  } else if (settingsMaxTokens != null) {
+    finalMaxTokens = settingsMaxTokens;
+  }
+
+  if (minMaxTokens != null) {
+    const minimum = Number(minMaxTokens);
+    if (finalMaxTokens == null || finalMaxTokens < minimum) {
+      if (settingsMaxTokens != null && minimum > settingsMaxTokens) {
+        finalMaxTokens = settingsMaxTokens;
+        minimumBlockedBySettings = true;
+      } else {
+        finalMaxTokens = minimum;
+        raisedToMinimum = true;
+      }
+    }
+  }
+
+  return {
+    finalMaxTokens,
+    cappedBySettings,
+    raisedToMinimum,
+    minimumBlockedBySettings,
+  };
+}
+
+function shouldRejectTruncatedOutput(finishReason, options = {}) {
+  return finishReason === 'length' && options.allow_truncated !== true;
+}
+
 /**
  * 非流式 POST，发送 JSON body，等待完整 HTTP 响应后返回。
  * 用于视觉分析等短请求，兼容 o-series 推理模型和各种第三方代理。
@@ -37,10 +94,16 @@ function postJSONNonStream(url, headers, body, timeoutMs = 120000) {
         try {
           const json = JSON.parse(raw);
           // 兼容标准 OpenAI 格式与推理模型
-          const content = json.choices?.[0]?.message?.content
-            || json.choices?.[0]?.message?.reasoning_content
-            || null;
-          resolve({ status: res.statusCode, body: content, raw });
+          const parsed = parseNonStreamCompletion(json);
+          resolve({
+            status: res.statusCode,
+            body: parsed.content,
+            raw,
+            finish_reason: parsed.finish_reason,
+            usage: parsed.usage,
+            reasoning_only: parsed.reasoning_only,
+            reasoning_length: parsed.reasoning_length,
+          });
         } catch (_) {
           resolve({ status: res.statusCode, body: null, raw });
         }
@@ -163,6 +226,9 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
       let accumulated = '';
       let sseBuffer = '';
       let firstToken = true;
+      let finishReason = null;
+      let usage = null;
+      let reasoningLength = 0;
       resetSilenceTimer();
 
       res.on('data', (chunk) => {
@@ -178,6 +244,10 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
           if (data === '[DONE]') continue;
           try {
             const evt = JSON.parse(data);
+            if (evt.usage) usage = evt.usage;
+            if (evt.choices?.[0]?.finish_reason) finishReason = evt.choices[0].finish_reason;
+            const reasoningDelta = evt.choices?.[0]?.delta?.reasoning_content;
+            if (typeof reasoningDelta === 'string') reasoningLength += reasoningDelta.length;
             const delta = evt.choices?.[0]?.delta?.content;
             if (delta) {
               if (firstToken) {
@@ -193,7 +263,13 @@ function postJSONStream(url, headers, body, silenceTimeoutMs = 60000, onProgress
 
       res.on('end', () => {
         clearTimeout(silenceTimer);
-        resolve({ status: statusCode, body: accumulated });
+        resolve({
+          status: statusCode,
+          body: accumulated,
+          finish_reason: finishReason,
+          usage,
+          reasoning_length: reasoningLength,
+        });
       });
       res.on('error', (e) => { clearTimeout(silenceTimer); reject(e); });
     });
@@ -309,7 +385,16 @@ function getConfigFromModelMap(db, sceneKey) {
 }
 
 async function generateText(db, log, serviceType, userPrompt, systemPrompt, options = {}) {
-  const { model: preferredModel, temperature = 0.7, json_mode = false, min_max_tokens = null, streamCallback = null, scene_key = null, stream } = options;
+  const {
+    model: preferredModel,
+    temperature = 0.7,
+    json_mode = false,
+    min_max_tokens = null,
+    streamCallback = null,
+    scene_key = null,
+    stream,
+    onFinish = null,
+  } = options;
 
   // F2: 若传入 scene_key，优先从 ai_model_map 查找对应的模型路由配置
   let config = null;
@@ -409,9 +494,28 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
   body = { ...body, ...customBodyParams };
   const startMs = Date.now();
   const authHeaders = { Authorization: 'Bearer ' + (config.api_key || ''), ...customHeaders };
+  const resolvedMax = resolveTextMaxTokens({
+    requestedMaxTokens: options.max_tokens,
+    settingsMaxTokens,
+    minMaxTokens: min_max_tokens,
+  });
+  finalMaxTokens = resolvedMax.finalMaxTokens;
+  if (finalMaxTokens != null) body.max_tokens = finalMaxTokens;
+  else delete body.max_tokens;
+  if (resolvedMax.minimumBlockedBySettings) {
+    log.warn('AI generateText: task minimum exceeds configured max_tokens; keeping configured hard limit', {
+      model,
+      settings_max_tokens: settingsMaxTokens,
+      requested_minimum: min_max_tokens,
+    });
+  }
 
   // ========== 流式 / 非流式 双路径 ==========
   let content = null;
+  let finishReason = null;
+  let usage = null;
+  let reasoningOnly = false;
+  let reasoningLength = 0;
 
   if (useStream) {
     // 路径 A：流式调用（速度快，实时进度）
@@ -426,12 +530,19 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
         if (streamCallback && accumulated) streamCallback(accumulated);
       }), log, 'generateText-stream', { isAgnes: isAgnesText });
       content = resStream.body;
+      finishReason = resStream.finish_reason || null;
+      usage = resStream.usage || null;
+      reasoningLength = resStream.reasoning_length || 0;
       if (!content || !String(content).trim()) {
         // 流式返回空内容（部分模型流式 SSE 不携带 content），自动降级非流式重试
         log.warn('AI stream returned empty content, auto-fallback to non-stream', { model, url: url.slice(0, 60) });
         try {
           const resNonStream = await withTextRateLimit(() => postJSONNonStream(url, authHeaders, body, 180000), log, 'generateText-empty-fallback', { isAgnes: isAgnesText });
           content = resNonStream.body ?? null;
+          finishReason = resNonStream.finish_reason || finishReason;
+          usage = resNonStream.usage || usage;
+          reasoningOnly = !!resNonStream.reasoning_only;
+          reasoningLength = resNonStream.reasoning_length || reasoningLength;
         } catch (fallbackErr) {
           log.error('AI non-stream fallback failed after empty stream', { error: fallbackErr.message, model });
         }
@@ -445,7 +556,14 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
           const resNonStream = await withTextRateLimit(() => postJSONNonStream(url, authHeaders, body, 180000), log, 'generateText-fallback', { isAgnes: isAgnesText });
           if (resNonStream.body != null) {
             content = resNonStream.body;
+            finishReason = resNonStream.finish_reason || null;
+            usage = resNonStream.usage || null;
+            reasoningOnly = !!resNonStream.reasoning_only;
+            reasoningLength = resNonStream.reasoning_length || 0;
           } else {
+            if (resNonStream.reasoning_only) {
+              throw new Error('AI 非流式只返回 reasoning_content，最终 content 为空；通常是 max_tokens 被推理过程耗尽');
+            }
             // postJSONNonStream 可能因 JSON 解析失败返回 { body: null, raw }
             log.warn('AI non-stream fallback raw response', { raw_preview: (resNonStream.raw || '').slice(0, 200) });
             throw new Error('AI 非流式返回内容为空: ' + (resNonStream.raw || '').slice(0, 200));
@@ -464,7 +582,14 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     const resNonStream = await withTextRateLimit(() => postJSONNonStream(url, authHeaders, body, 180000), log, 'generateText-nonstream', { isAgnes: isAgnesText });
     if (resNonStream.body != null) {
       content = resNonStream.body;
+      finishReason = resNonStream.finish_reason || null;
+      usage = resNonStream.usage || null;
+      reasoningOnly = !!resNonStream.reasoning_only;
+      reasoningLength = resNonStream.reasoning_length || 0;
     } else {
+      if (resNonStream.reasoning_only) {
+        throw new Error('AI 只返回了 reasoning_content，最终 content 为空；通常是 max_tokens 被推理过程耗尽');
+      }
       log.warn('AI non-stream raw response', { raw_preview: (resNonStream.raw || '').slice(0, 200) });
       throw new Error('AI 返回内容为空: ' + (resNonStream.raw || '').slice(0, 200));
     }
@@ -475,6 +600,24 @@ async function generateText(db, log, serviceType, userPrompt, systemPrompt, opti
     throw new Error('AI 返回内容为空');
   }
   log.info('AI raw response received', { model, text_length: content.length, elapsed_ms: elapsedMs, text_preview: content.slice(0, 200) });
+  const finishMeta = {
+    model,
+    finish_reason: finishReason,
+    usage,
+    used_reasoning_fallback: reasoningOnly,
+    reasoning_length: reasoningLength,
+    max_tokens: finalMaxTokens,
+    content_length: content.length,
+  };
+  if (finishReason === 'length') {
+    log.warn('AI output reached max_tokens and was truncated', finishMeta);
+  }
+  if (typeof onFinish === 'function') {
+    try { onFinish(finishMeta); } catch (_) {}
+  }
+  if (shouldRejectTruncatedOutput(finishReason, options)) {
+    throw new Error(`AI 输出被截断（finish_reason=length, max_tokens=${finalMaxTokens ?? 'model-default'}）；请增大输出预算或拆分任务`);
+  }
   try { require('../middleware/costTracker').recordAuto(db, { service_type: 'text', provider: config.provider || 'openai', model, metrics: { tokens: content.length } }); } catch (_) {}
   return content;
 }
@@ -561,10 +704,19 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
   };
   body = applyDeepSeekChatOptions(config, body);
   const authHeaders = { Authorization: 'Bearer ' + (config.api_key || '') };
+  const resolvedStreamMax = resolveTextMaxTokens({
+    requestedMaxTokens: options.max_tokens,
+    settingsMaxTokens,
+    minMaxTokens: min_max_tokens,
+  });
+  finalMaxTokens = resolvedStreamMax.finalMaxTokens;
+  if (finalMaxTokens != null) body.max_tokens = finalMaxTokens;
+  else delete body.max_tokens;
   const silenceMs = options.silence_timeout_ms != null ? Number(options.silence_timeout_ms) : 120000;
   const startMs = Date.now();
 
   let content = null;
+  let streamFinishReason = null;
 
   // 尝试流式，失败自动降级为非流式
   try {
@@ -580,10 +732,12 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
       if (onDelta && delta) onDelta(delta);
     }), log, 'streamGenerateText-stream');
     content = res.body;
+    streamFinishReason = res.finish_reason || null;
     if (!content || !String(content).trim()) {
       log.warn('AI streamGenerateText: stream returned empty content, auto-fallback to non-stream', { model, url: url.slice(0, 60) });
       const resNonStream = await withTextRateLimit(() => postJSONNonStream(url, authHeaders, body, 180000), log, 'streamGenerateText-empty-fallback', { isAgnes: isAgnesText });
       content = resNonStream.body ?? null;
+      streamFinishReason = resNonStream.finish_reason || streamFinishReason;
     }
   } catch (streamErr) {
     const errMsg = (streamErr.message || '').toLowerCase();
@@ -592,6 +746,7 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
       const resNonStream = await withTextRateLimit(() => postJSONNonStream(url, authHeaders, body, 180000), log, 'streamGenerateText-fallback', { isAgnes: isAgnesText });
       if (resNonStream.body != null) {
         content = resNonStream.body;
+        streamFinishReason = resNonStream.finish_reason || null;
       } else {
         throw new Error('AI 非流式返回内容为空: ' + (resNonStream.raw || '').slice(0, 200));
       }
@@ -602,6 +757,9 @@ async function streamGenerateText(db, log, serviceType, userPrompt, systemPrompt
 
   if (!content) {
     throw new Error('AI 返回内容为空');
+  }
+  if (shouldRejectTruncatedOutput(streamFinishReason, options)) {
+    throw new Error(`AI 流式输出被截断（finish_reason=length, max_tokens=${finalMaxTokens ?? 'model-default'}）`);
   }
   log.info('AI streamGenerateText done', { model, text_length: content.length, elapsed_ms: Date.now() - startMs });
   return content;
@@ -851,4 +1009,9 @@ module.exports = {
   EXTRACT_PROMPTS,
   isRefusalResponse,
   postJSONWithTimeout,
+  _internal: {
+    parseNonStreamCompletion,
+    resolveTextMaxTokens,
+    shouldRejectTruncatedOutput,
+  },
 };

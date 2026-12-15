@@ -73,17 +73,17 @@ Each element is a character object containing the above fields.`;
   return getDefaultPromptBody('character_extraction') + `\n- **风格要求**：${style}\n- **图片比例**：${imageRatio}\n输出格式：\n**重要：必须只返回纯JSON数组，不要包含任何markdown代码块、说明文字或其他内容。直接以 [ 开头，以 ] 结尾。**\n每个元素是一个角色对象，包含上述字段。`;
 }
 
-function getStoryboardSystemPrompt(cfg) {
+function getStoryboardSystemPromptRaw(cfg) {
   if (isEnglish(cfg)) {
     return `[Role] You are a senior film storyboard artist, proficient in Robert McKee's shot breakdown theory, skilled at building emotional rhythm.
 
 [Task] Break down the novel script into storyboard shots based on **independent action units**.
 
 [Shot Breakdown Principles]
-1. **Action Unit Division**: Each storyboard shot corresponds to a **narrative beat**, and may contain 1-4 rapid internal cuts (described in the style of "Shot 1 ... Cut to Shot 2 ...") to fully utilize AI video clips of 5-15 seconds, avoiding excessive short clips caused by the old "one action per shot" rule that wastes generation time.
-   - Ideal for merging character power awakening, quick reactions, or continuous actions into one storyboard entry connected by internal cuts
-   - Only split into separate shots when there are clear pauses, scene changes, or narrative reasons for independent presentation
-   - Traditional storyboard prompt style (with multi-shot cut descriptions) is fully supported
+1. **Action Unit Division**: Each storyboard shot is exactly ONE continuous camera take and ONE narrative beat.
+   - NEVER write internal cuts such as "Shot 1 ... Cut to Shot 2 ...", "cut to", "scene switch", or multiple numbered shots inside one storyboard object.
+   - If the story needs a cut, create a separate storyboard object for each side of the cut.
+   - All people, props and actions in action must belong to the same continuous space and time.
 
 2. **Shot Type Standards** (choose based on storytelling needs):
    - Extreme Long Shot (ELS): Environment, atmosphere building
@@ -156,8 +156,8 @@ function getStoryboardSystemPrompt(cfg) {
 **CRITICAL: Return ONLY a valid JSON array. Do NOT include any markdown code blocks, explanations, or other text. Start directly with [ and end with ].**
 
 [Important Notes]
-- Shot count should match the number of **narrative beats** in the script (merging rapid consecutive actions with internal cuts inside a single storyboard entry is encouraged to optimize AI video duration)
-- Each shot must have clear title, action (which may include multi-cut descriptions), result
+- Shot count should match the number of **narrative beats** in the script; split a new storyboard whenever the script cuts to a new shot.
+- Each shot must have one clear title, one continuous action and one visible result; internal cut descriptions are forbidden.
 - Shot types must match storytelling rhythm (don't use same shot type continuously)
 - Emotion intensity must accurately reflect script atmosphere changes
 - segment_index must be sequential integers starting from 0; all shots in the same segment share the same index and title`;
@@ -172,10 +172,10 @@ function getStoryboardSystemPrompt(cfg) {
 【任务】将小说剧本按**独立动作单元**拆解为分镜头方案。
 
 【分镜拆解原则】
-1. **动作单元划分**：每个分镜对应一个**叙事节拍**，允许包含1-4个快速连续的内部切镜（使用“镜头1 ... 切镜到镜头2 ...”风格描述），以充分利用AI视频至少5秒、最长可达15秒的时长，避免因“一个镜头一个动作”导致产生过多短时长片段造成时间浪费。
-   - 适合将角色能量觉醒、快速反应、连续动作等合并在一个分镜内，用内部切镜串联
-   - 仅当动作间有明显停顿、场景切换或叙事需要独立呈现时，才拆分为多个分镜
-   - 传统分镜风格的提示词（含多镜头切镜描述）同样支持
+1. **动作单元划分**：每个分镜必须是一个**连续镜头**，对应一个叙事节拍。
+   - **禁止**在一个分镜里写“切镜到”“切至”“镜头1……镜头2……”等内部切镜描述。
+   - 需要切换镜头或场景时，必须拆成两个独立分镜。
+   - 一个分镜内的人物、道具、动作必须发生在同一连续时空。
 
 2. **景别标准**（根据叙事需要选择）：
    - 大远景：环境、氛围营造
@@ -234,7 +234,7 @@ function getStoryboardSystemPrompt(cfg) {
 - duration 时长：依据动作+对白估算，一般 2-8 秒；纯静态空镜 2-3 秒
 
 **③ 单分镜单一语义**
-- 一个分镜聚焦一个叙事节拍；若动作确实复杂，用"切至"式内部多切镜描述，不要写成一句无法执行的长句
+- 一个分镜只包含一个连续镜头和一个可执行动作；禁止内部切镜，动作复杂时拆成多个分镜
 - action 中出现的每个动作主体，都必须能在 characters 或画面元素中找到对应，禁止"一群人""众人"这类无法定妆的模糊主体
 
 **④ 首尾帧可生成性校验（关键）**
@@ -286,8 +286,8 @@ function getStoryboardSystemPrompt(cfg) {
 **重要：必须只返回纯JSON数组，不要包含任何markdown代码块、说明文字或其他内容。直接以 [ 开头，以 ] 结尾。**
 
 【重要提示】
-- 镜头数量应与剧本中的**叙事节拍**数量匹配（允许在单个分镜内用内部切镜合并快速连续动作，以优化AI视频时长）
-- 每个分镜必须有明确的 title（标题）、action（动作）和 result（结果）；action 中可包含多镜头切镜描述
+- 镜头数量应与剧本中的**叙事节拍**数量匹配；剧本发生镜头切换时应拆成新的分镜。
+- 每个分镜必须有明确的 title（标题）、一个连续 action（动作）和一个可见 result（结果）；action 中禁止多镜头切镜描述
 - 景别选择必须符合叙事节奏（不要连续使用同一景别）
 - 情绪强度必须准确反映剧本氛围变化
 - segment_index 必须从0开始递增的整数，同一段落内所有镜头共享相同的 segment_index 和 segment_title
@@ -304,6 +304,18 @@ function getStoryboardSystemPrompt(cfg) {
 /**
  * 全能片段描述统一格式说明（分镜批量生成 / 生成全能提示词 / 润色 共用）
  */
+function singleShotOutputGuard(cfg) {
+  if (isEnglish(cfg)) {
+    return '\n\n[HIGHEST PRIORITY — SINGLE CONTINUOUS SHOT]\nEvery storyboard object is exactly one continuous camera take. NEVER write internal cuts such as "Cut to", "Shot 1 ... Shot 2", or scene switches inside one object. Split every cut into a separate storyboard.';
+  }
+  return '\n\n【最高优先级——单分镜单镜头】\n每个分镜只能是一个连续镜头。禁止在一个分镜对象中写“切至”“切镜到”“镜头1……镜头2……”或场景切换；需要切换镜头时必须拆成独立分镜。';
+}
+
+function getStoryboardSystemPrompt(cfg) {
+  const base = getStoryboardSystemPromptRaw(cfg);
+  return base + singleShotOutputGuard(cfg);
+}
+
 function getUniversalOmniMultiBeatFormatSpec(cfg) {
   const { DEFAULT_LINE3 } = require('./universalOmniMultiBeatFormat');
   if (isEnglish(cfg)) {
@@ -467,7 +479,7 @@ function formatUserPrompt(cfg, key, ...args) {
  * @param {object} cfg - 配置对象
  * @param {number|null} shotDuration - 单镜建议时长（秒），由后端从项目配置或总时长/数量推算后注入
  */
-function getStoryboardUserPromptSuffix(cfg, shotDuration) {
+function getStoryboardUserPromptSuffixRaw(cfg, shotDuration) {
   const lang = isEnglish(cfg) ? 'en' : 'zh';
   const durationHint = shotDuration && Number.isFinite(Number(shotDuration)) && Number(shotDuration) > 0
     ? Number(shotDuration)
@@ -498,7 +510,7 @@ function getStoryboardUserPromptSuffix(cfg, shotDuration) {
     : '综合对话、动作、情绪估算每镜时长（秒）';
   return `
 
-【分镜要素】每个分镜聚焦一个叙事节拍（可包含内部多切镜序列），描述要详尽具体：
+【分镜要素】每个分镜是一个连续镜头，只聚焦一个叙事节拍（禁止内部多切镜），描述要详尽具体：
 1. **镜头标题(title)**：用3-5个字概括该镜头的核心内容或情绪
 2. **时间**：[清晨/午后/深夜/具体时分+详细光线描述]
 3. **地点**：[场景完整描述+空间布局+环境细节]
@@ -540,6 +552,11 @@ function getStoryboardUserPromptSuffix(cfg, shotDuration) {
  * 即使布局锚点（蓝色框）写得不好（例如“手机位于画面右侧，模拟视频连线视角”），
  * 这个铁律也必须以绝对优先级覆盖任何会导致比例失真的暗示。
  */
+function getStoryboardUserPromptSuffix(cfg, shotDuration) {
+  const base = getStoryboardUserPromptSuffixRaw(cfg, shotDuration);
+  return base + singleShotOutputGuard(cfg);
+}
+
 function getRealisticPhysicalScaleContract(isEn) {
   if (isEn) {
     return `【HIGHEST PRIORITY REALISTIC PHYSICAL SCALE & PROPORTION CONTRACT — ABSOLUTE OVERRIDE, MUST OBEY 100%, HIGHER THAN ANY LAYOUT DESCRIPTION】
@@ -1378,7 +1395,7 @@ Solid white only (RGB 255,255,255). No watermark logos. Panel titles and materia
  * 分镜图片 prompt 二次优化：将分镜叙事描述转化为图片生成模型优化的 prompt
  * 供 imageService.js Step3.5 调用，结果回写 image_generations.prompt
  */
-function getImagePolishPrompt(cfg) {
+function getImagePolishPromptRaw(cfg) {
   const isEn = isEnglish(cfg);
   if (isEn) {
     return `You are an expert image prompt engineer specializing in AI image generation for cinematic storyboards.
@@ -1536,6 +1553,17 @@ ADDITIONAL_POLISH_MODE (short drama enhancement — still MUST obey MULTI_BEAT_O
  * 从已完成的 polished_prompt 中提取连戏状态快照（角色服装/位置/表情）
  * 结果为 JSON 字符串，存入 storyboards.continuity_snapshot
  */
+function getImagePolishPrompt(cfg) {
+  let prompt = getImagePolishPromptRaw(cfg);
+  if (!isEnglish(cfg)) {
+    prompt = prompt.replace(
+      /(?:^|\n)5\. \*\*[^\n]*[\s\S]*?(?=\n6\.)/,
+      '\n5. **角色身份与参考图规则**：\n   - 有角色参考图时，参考图负责完整五官、脸型和发型；文字只保留“姓名 + 2～4 个不可变辨识标记 + 当前服装”，不要重复整段外貌锚点。\n   - 没有角色参考图时，只从 PROMPT 提取简短身份特征；信息不足时保持克制，禁止脑补。\n   - 没有 PREV_CONTINUITY_STATE 时，服装只能采用 PROMPT 或 ASSETS 中已有描述。\n   - 禁止新增 ASSETS 和 ACTION 之外的人物、道具或背景主体。'
+    );
+  }
+  return prompt;
+}
+
 function getContinuitySnapshotPrompt() {
   return `You are a script supervisor (continuity analyst) for a film production.
 

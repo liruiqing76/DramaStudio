@@ -30,7 +30,7 @@ async function translatePromptToChinese(db, log, model, prompt) {
     scene_key: 'scene_extraction',
     model: model || undefined,
     temperature: 0.2,
-    max_tokens: 400,
+    max_tokens: 1000,
   });
   return (text || '').toString().trim();
 }

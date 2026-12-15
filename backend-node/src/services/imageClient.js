@@ -9,6 +9,7 @@ const taskService = require('./taskService');
 const { loadConfig } = require('../config');
 const { postJSONWithTimeout } = require('./aiClient');
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
+const { fitQwenImagePrompt } = require('../utils/visualPrompt');
 
 /**
  * 带自动重试的fetch - 处理网络瞬时故障（隧道断开、ECONNRESET等）
@@ -970,7 +971,7 @@ async function callDashScopeImageApi(config, log, opts) {
 
   if (isQwenImage) {
     // 千问文生图：仅支持单条 text，长度不超过 800 字符；同步接口，无 stream/enable_interleave
-    const text = (prompt || '').toString().trim().slice(0, 800);
+    const text = fitQwenImagePrompt(prompt, 800);
     const body = {
       model: model || 'qwen-image-max',
       input: {
@@ -1470,6 +1471,13 @@ async function callGeminiImageApi(db, config, log, opts) {
  * @param {object} opts - { prompt, model?, size?, quality?, drama_id, preferred_provider?, character_id?, image_type?, image_gen_id, user_negative_prompt? }
  * @returns {Promise<{ image_url?: string, error?: string }>}
  */
+function shouldInjectReferencePromptHeader(protocol, config, model, referenceUrls) {
+  if (!Array.isArray(referenceUrls) || referenceUrls.length === 0) return false;
+  if (protocol === 'gemini') return false;
+  if (protocol === 'dashscope' && isQwenImageProvider(config, model)) return false;
+  return true;
+}
+
 async function callImageApi(db, log, opts) {
   const { sanitizePrompt } = require('./contentSafety');
   opts = { ...opts, prompt: sanitizePrompt(opts.prompt) };
@@ -1510,11 +1518,7 @@ async function callImageApi(db, log, opts) {
   // 其他所有模型（Doubao/DashScope/NanoBanana/OpenAI-compat 等）通过文字告知模型各参考图用途，
   // 避免模型模仿参考图的宫格/四视图布局，同时抑制生成分割画面。
   let effectivePrompt = prompt || '';
-  if (
-    protocol !== 'gemini' &&
-    Array.isArray(reference_image_urls) && reference_image_urls.length > 0 &&
-    system_prompt
-  ) {
+  if (shouldInjectReferencePromptHeader(protocol, config, model, reference_image_urls) && system_prompt) {
     const refLines = String(system_prompt).split('\n').filter(l => /^Image\s+\d+:/i.test(l));
     if (refLines.length > 0) {
       const refHeader = refLines
@@ -2432,4 +2436,7 @@ module.exports = {
   /** 图床 URL 缓存（image_proxy_cache），供 SD2 认证等复用 */
   getProxyCache,
   setProxyCache,
+  _internal: {
+    shouldInjectReferencePromptHeader,
+  },
 };

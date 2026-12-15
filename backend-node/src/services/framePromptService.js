@@ -706,7 +706,7 @@ async function regenerateLayoutDescription(db, log, storyboardId) {
   log.info('[布局重生成] 开始', { storyboard_id: sid, has_prev: !!prevSb, has_next: !!nextSb });
 
   const raw = await aiClient.generateText(db, log, 'text', userPrompt, systemPrompt, {
-    max_tokens: 300,
+    max_tokens: 800,
     temperature: 0.35,
   });
 
